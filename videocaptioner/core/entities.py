@@ -21,6 +21,8 @@ class SubtitleProcessData:
     original_text: str
     translated_text: str = ""
     optimized_text: str = ""
+    # 译文为空、等于原文或来自失败回退时置 False，避免污染 7 天缓存
+    cacheable: bool = True
 
 
 class SupportedAudioFormats(Enum):
@@ -580,14 +582,16 @@ class TranscribeConfig:
     faster_whisper_model_dir: Optional[str] = None
     faster_whisper_device: str = "cuda"
     faster_whisper_vad_filter: bool = True
-    faster_whisper_vad_threshold: float = 0.5
+    faster_whisper_vad_threshold: float = 0.15
     faster_whisper_vad_method: Optional[VadMethodEnum] = VadMethodEnum.SILERO_V3
     faster_whisper_ff_mdx_kim2: bool = False
     faster_whisper_one_word: bool = True
     faster_whisper_prompt: Optional[str] = None
     # 断句停顿阈值（毫秒）：停顿达到它就断句。
     # faster-whisper 自身默认是 3 秒，会把中间停顿 1~2 秒的几句话并成一句。
-    faster_whisper_max_gap_ms: int = 1000
+    faster_whisper_max_gap_ms: int = 500
+    # 单行字幕最大长度：中日韩按字，其它语言按单词。
+    max_line_length: int = 25
 
     def _mask_key(self, key: Optional[str]) -> str:
         """Mask sensitive key for display"""
@@ -653,7 +657,7 @@ class SubtitleConfig:
     thread_num: int = 10
     batch_size: int = 10
     # 字幕布局和分割
-    subtitle_layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ORIGINAL_ON_TOP
+    subtitle_layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ONLY_TRANSLATE
     max_word_count_cjk: int = 12
     max_word_count_english: int = 18
     need_split: bool = True
@@ -663,7 +667,7 @@ class SubtitleConfig:
     # 分割类型：句子分段（一句一条）/ 语义分段
     split_type: SubtitleSplitTypeEnum = SubtitleSplitTypeEnum.SENTENCE
     # 断句停顿阈值（毫秒）：停顿达到它就另起一条字幕（不管是不是同一个人）
-    speaker_gap_ms: int = 1000
+    speaker_gap_ms: int = 500
     # 是否删除字幕末尾的中文标点
     remove_punctuation: bool = True
     # 源语言（用于字幕文件的语言标注）；为空表示自动检测
@@ -723,7 +727,7 @@ class SynthesisConfig:
     soft_subtitle: bool = True
     render_mode: SubtitleRenderModeEnum = SubtitleRenderModeEnum.ASS_STYLE
     video_quality: VideoQualityEnum = VideoQualityEnum.MEDIUM
-    subtitle_layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ORIGINAL_ON_TOP
+    subtitle_layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ONLY_TRANSLATE
     # 字幕样式配置
     ass_style: str = ""  # ASS 样式字符串
     rounded_style: Optional[dict] = None  # 圆角背景样式配置
@@ -784,9 +788,14 @@ class SubtitleTask:
     subtitle_path: str = ""
     # 输入原始视频文件
     video_path: Optional[str] = None
+    # 转录时选中的音轨（0 开始）；用同一音轨做静音分析，避免多音轨视频错位
+    selected_audio_track_index: int = 0
 
     # 输出 断句、优化、翻译 后的字幕文件
     output_path: Optional[str] = None
+
+    # 源转录是否已有词级时间戳（FasterWhisper 一键流程）
+    source_word_timestamps: bool = False
 
     # 是否需要执行下一个任务（视频合成）
     need_next_task: bool = True

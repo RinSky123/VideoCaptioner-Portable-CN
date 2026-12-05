@@ -1,4 +1,5 @@
 # coding:utf-8
+import json
 from enum import Enum
 
 from PyQt5.QtCore import QLocale
@@ -81,11 +82,14 @@ class Config(QConfig):
     llm_service = OptionsConfigItem(
         "LLM",
         "LLMService",
-        LLMServiceEnum.OPENAI,
+        LLMServiceEnum.PUBLIC_FREE,
         OptionsValidator(LLMServiceEnum),
         EnumSerializer(LLMServiceEnum),
     )
 
+    llm_public_migrated = ConfigItem(
+        "LLM", "PublicFreeMigratedV1", False, BoolValidator()
+    )
     openai_model = ConfigItem("LLM", "OpenAI_Model", "gpt-4o-mini")
     openai_api_key = ConfigItem("LLM", "OpenAI_API_Key", "")
     openai_api_base = ConfigItem("LLM", "OpenAI_API_Base", "https://api.openai.com/v1")
@@ -195,7 +199,11 @@ class Config(QConfig):
         "FasterWhisper", "VadFilter", True, BoolValidator()
     )
     faster_whisper_vad_threshold = RangeConfigItem(
-        "FasterWhisper", "VadThreshold", 0.4, RangeValidator(0, 1)
+        "FasterWhisper", "VadThreshold", 0.2, RangeValidator(0, 1)
+    )
+    # 一次性迁移标记：旧默认 0.4/0.5/0.15 → 0.2
+    faster_whisper_vad_migrated = ConfigItem(
+        "FasterWhisper", "VadThresholdMigratedV3", False, BoolValidator()
     )
     faster_whisper_vad_method = OptionsConfigItem(
         "FasterWhisper",
@@ -238,6 +246,40 @@ class Config(QConfig):
     max_word_count_english = ConfigItem(
         "Subtitle", "MaxWordCountEnglish", 20, RangeValidator(8, 100)
     )
+    # 单行字幕最大长度：中日韩按字，其他语言按单词。
+    # 统一接管原来的中文最大字数 / 英文最大单词数两个设置。
+    max_line_length = ConfigItem(
+        "Subtitle", "MaxLineLength", 25, RangeValidator(5, 80)
+    )
+    # 精准检查字幕的默认视图：0 三栏 / 1 文稿 / 2 列表 / 3 双栏校对
+    inspector_view_mode = ConfigItem(
+        "Subtitle", "InspectorViewMode", 3, RangeValidator(0, 3)
+    )
+    # 底部波形播放头是否固定在正中间（默认固定，改完自动记忆）
+    inspector_fixed_playhead = ConfigItem(
+        "Subtitle", "InspectorFixedPlayhead", True, BoolValidator()
+    )
+    # 视频渲染：gpu = libmpv OpenGL（默认）；sw = 软件渲染回退
+    video_render_mode = OptionsConfigItem(
+        "Video",
+        "RenderMode",
+        "gpu",
+        OptionsValidator(["gpu", "sw"]),
+    )
+    # 多轨字幕校对：0 双语（原文+译文）/ 1 参考轨（主轨+第二份字幕，只读）
+    inspector_multitrack = ConfigItem(
+        "Subtitle", "InspectorMultitrack", False, BoolValidator()
+    )
+    inspector_multitrack_mode = ConfigItem(
+        "Subtitle", "InspectorMultitrackMode", 0, RangeValidator(0, 1)
+    )
+    # 检查页快速翻译的记忆选项
+    inspector_translator = ConfigItem(
+        "Subtitle", "InspectorTranslator", "bing"
+    )
+    inspector_target_language = ConfigItem(
+        "Subtitle", "InspectorTargetLanguage", "简体中文"
+    )
     # 分割类型：句子分段（一句一条）/ 语义分段
     split_type = OptionsConfigItem(
         "Subtitle",
@@ -252,7 +294,11 @@ class Config(QConfig):
     )
     # 说话停顿达到这个时长就另起一条字幕（毫秒）
     speaker_gap_ms = ConfigItem(
-        "Subtitle", "SpeakerGapMs", 1000, RangeValidator(200, 5000)
+        "Subtitle", "SpeakerGapMs", 500, RangeValidator(200, 5000)
+    )
+    # 一次性迁移标记：把旧默认值 1 秒改成 0.5 秒
+    speaker_gap_migrated = ConfigItem(
+        "Subtitle", "SpeakerGapMigratedV2", False, BoolValidator()
     )
     custom_prompt_text = ConfigItem("Subtitle", "CustomPromptText", "")
 
@@ -273,9 +319,13 @@ class Config(QConfig):
     subtitle_layout = OptionsConfigItem(
         "SubtitleStyle",
         "Layout",
-        SubtitleLayoutEnum.TRANSLATE_ON_TOP,
+        SubtitleLayoutEnum.ONLY_TRANSLATE,
         OptionsValidator(SubtitleLayoutEnum),
         EnumSerializer(SubtitleLayoutEnum),
+    )
+    # 一次性迁移标记：把旧默认「译文在上」改成「仅译文」
+    subtitle_layout_migrated = ConfigItem(
+        "SubtitleStyle", "LayoutMigratedV2", False, BoolValidator()
     )
     subtitle_preview_image = ConfigItem("SubtitleStyle", "PreviewImage", "")
 
@@ -348,22 +398,99 @@ class Config(QConfig):
 cfg = Config()
 cfg.themeMode.value = Theme.DARK
 cfg.themeColor.value = QColor("#ff28f08b")
+
+
+def _sanitize_removed_qwen_settings() -> None:
+    """千问已移除：清掉旧配置，避免旧枚举值让启动失败。"""
+    try:
+        if not SETTINGS_PATH.exists():
+            return
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
+        changed = False
+        transcribe = data.get("Transcribe")
+        if isinstance(transcribe, dict) and transcribe.get("TranscribeModel") == "Qwen3-ASR ✨":
+            transcribe["TranscribeModel"] = "FasterWhisper ✨"
+            changed = True
+        if "QwenASR" in data:
+            data.pop("QwenASR", None)
+            changed = True
+        if changed:
+            SETTINGS_PATH.write_text(
+                json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8"
+            )
+    except Exception:
+        pass
+
+
+_sanitize_removed_qwen_settings()
 qconfig.load(SETTINGS_PATH, cfg)
 
 
 def _migrate_pause_split_threshold() -> None:
-    """把早期测试版写入的 400ms 阈值升级为新的 1 秒。
+    """把旧的停顿阈值迁移成本版的 0.5 秒。
 
-    停顿断句阈值最初实现时默认值是 400 毫秒（过于激进），
-    后来按需求改成 1000 毫秒。老配置文件里可能已经存了 400，
-    这里做一次性迁移，避免用户拿到新版本却仍是旧行为。
+    历史默认值：400ms（早期测试版）→ 1000ms → 500ms。
+    只在第一次运行 1.4.2.1 时迁移一次，之后用户在字幕设置里
+    自己改的值不会再被覆盖。
     """
     try:
-        if cfg.speaker_gap_ms.value == 400:
-            cfg.speaker_gap_ms.value = 1000
-            qconfig.save()
+        if cfg.speaker_gap_migrated.value:
+            return
+        if cfg.speaker_gap_ms.value in (400, 1000):
+            cfg.speaker_gap_ms.value = 500
+        cfg.speaker_gap_migrated.value = True
+        qconfig.save()
+    except Exception:
+        pass
+
+
+def _migrate_subtitle_layout() -> None:
+    """旧默认是「译文在上」，用户要求改成「仅译文」。
+
+    只迁移旧默认值；用户如果选的是「原文在上 / 仅原文」，保持不动。
+    """
+    try:
+        if cfg.subtitle_layout_migrated.value:
+            return
+        if cfg.subtitle_layout.value == SubtitleLayoutEnum.TRANSLATE_ON_TOP:
+            cfg.subtitle_layout.value = SubtitleLayoutEnum.ONLY_TRANSLATE
+        cfg.subtitle_layout_migrated.value = True
+        qconfig.save()
+    except Exception:
+        pass
+
+
+def _migrate_vad_threshold() -> None:
+    """VAD 阈值旧默认 0.4/0.5/0.15 统一改成 0.2。"""
+    try:
+        if cfg.faster_whisper_vad_migrated.value:
+            return
+        value = cfg.faster_whisper_vad_threshold.value
+        if any(abs(value - old) < 1e-6 for old in (0.4, 0.5, 0.15)):
+            cfg.faster_whisper_vad_threshold.value = 0.2
+        cfg.faster_whisper_vad_migrated.value = True
+        qconfig.save()
+    except Exception:
+        pass
+
+
+def _migrate_llm_service_to_public() -> None:
+    """旧版默认是 OpenAI；没有配置 Key 时切到公益模型，开箱即用。"""
+    try:
+        if cfg.llm_public_migrated.value:
+            return
+        if (
+            cfg.llm_service.value == LLMServiceEnum.OPENAI
+            and not str(cfg.openai_api_key.value or "").strip()
+        ):
+            cfg.llm_service.value = LLMServiceEnum.PUBLIC_FREE
+        cfg.llm_public_migrated.value = True
+        qconfig.save()
     except Exception:
         pass
 
 
 _migrate_pause_split_threshold()
+_migrate_subtitle_layout()
+_migrate_vad_threshold()
+_migrate_llm_service_to_public()

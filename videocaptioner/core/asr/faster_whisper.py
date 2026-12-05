@@ -12,6 +12,7 @@ try:
 except ImportError:
     GPUtil = None  # type: ignore[assignment]
 
+from ..utils.cancellation import CancelToken, CancelledError
 from ..utils.logger import setup_logger
 from ..utils.subprocess_helper import StreamReader
 from .asr_data import ASRData, ASRDataSeg
@@ -42,7 +43,7 @@ class FasterWhisperASR(BaseASR):
         need_word_time_stamp: bool = False,
         # VAD 相关参数
         vad_filter: bool = True,
-        vad_threshold: float = 0.4,
+        vad_threshold: float = 0.15,
         vad_method: str = "",  # https://github.com/Purfview/whisper-standalone-win/discussions/231
         # 音频处理
         ff_mdx_kim2: bool = False,
@@ -54,7 +55,8 @@ class FasterWhisperASR(BaseASR):
         max_comma: int = 20,
         max_comma_cent: int = 50,
         prompt: Optional[str] = None,
-        max_gap_ms: int = 1000,
+        max_gap_ms: int = 500,
+        cancel_token: Optional[CancelToken] = None,
     ):
         super().__init__(audio_input, use_cache)
 
@@ -86,7 +88,8 @@ class FasterWhisperASR(BaseASR):
         self.prompt = prompt
         # 说话的停顿达到这个时长就当断句（毫秒）。faster-whisper 官方默认
         # 是 3 秒，会把中间停顿 1~2 秒的几句话并成一条字幕。
-        self.max_gap_ms = int(max_gap_ms or 1000)
+        self.max_gap_ms = int(max_gap_ms or 500)
+        self.cancel_token = cancel_token
 
         self.process = None
 
@@ -289,6 +292,15 @@ class FasterWhisperASR(BaseASR):
 
             # 实时处理输出
             while True:
+                # 用户取消：立刻结束 whisper 进程，别让线程一直挂着
+                if self.cancel_token is not None and self.cancel_token.cancelled:
+                    self.process.kill()
+                    try:
+                        self.process.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise CancelledError("任务已取消")
+
                 # 检查进程状态
                 if self.process.poll() is not None:
                     # 进程已ended，Reading剩余输出

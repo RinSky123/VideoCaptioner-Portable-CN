@@ -37,23 +37,13 @@ class SubtitleSettingDialog(MessageBoxBase):
             self,
         )
 
-        self.word_count_cjk_card = SpinBoxSettingCard(
-            cfg.max_word_count_cjk,
+        self.max_line_length_card = SpinBoxSettingCard(
+            cfg.max_line_length,
             FIF.TILES,  # type: ignore
-            self.tr("中文最大字数"),
-            self.tr("单条字幕的最大字数 (对于中日韩等字符)"),
-            minimum=8,
-            maximum=50,
-            parent=self,
-        )
-
-        self.word_count_english_card = SpinBoxSettingCard(
-            cfg.max_word_count_english,
-            FIF.TILES,  # type: ignore
-            self.tr("英文最大单词数"),
-            self.tr("单条字幕的最大单词数 (英文)"),
-            minimum=8,
-            maximum=50,
+            self.tr("单行最大长度"),
+            self.tr("中日韩按字计算，其他语言按单词计算（默认 25）"),
+            minimum=5,
+            maximum=80,
             parent=self,
         )
 
@@ -62,7 +52,7 @@ class SubtitleSettingDialog(MessageBoxBase):
             cfg.speaker_gap_ms,
             FIF.PEOPLE,  # type: ignore
             self.tr("停顿断句阈值"),
-            self.tr("说话停顿达到此毫秒数就另起一条字幕（默认 1000 毫秒，即 1 秒）"),
+            self.tr("说话停顿达到此毫秒数就另起一条字幕（默认 500 毫秒，即 0.5 秒）"),
             minimum=200,
             maximum=5000,
             step=100,
@@ -81,8 +71,7 @@ class SubtitleSettingDialog(MessageBoxBase):
         self.viewLayout.addWidget(self.titleLabel)
         self.viewLayout.addWidget(self.split_card)
         self.viewLayout.addWidget(self.split_type_card)
-        self.viewLayout.addWidget(self.word_count_cjk_card)
-        self.viewLayout.addWidget(self.word_count_english_card)
+        self.viewLayout.addWidget(self.max_line_length_card)
         self.viewLayout.addWidget(self.speaker_gap_card)
         self.viewLayout.addWidget(self.remove_punctuation_card)
         # 设置间距

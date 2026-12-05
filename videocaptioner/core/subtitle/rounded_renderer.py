@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 from PIL import Image, ImageDraw
 
 from videocaptioner.core.entities import SubtitleLayoutEnum
+from videocaptioner.core.utils.cancellation import CancelToken, run_process
 from videocaptioner.core.utils.logger import setup_logger
 
 from .font_utils import FontType, get_font
@@ -275,6 +276,7 @@ def render_rounded_video(
     preset: str = "medium",
     progress_callback: Optional[Callable] = None,
     reference_height: int = 720,
+    cancel_token: Optional[CancelToken] = None,
 ) -> None:
     """
     渲染圆角背景字幕到视频（分批overlay方案）
@@ -316,6 +318,8 @@ def render_rounded_video(
 
     # 获取视频信息
     width, height, video_duration = _get_video_info(video_path)
+    if video_duration > 0:
+        asr_data.clamp_to_duration(int(video_duration * 1000))
 
     # 构建并缩放样式
     style_config = rounded_style or {}
@@ -343,6 +347,8 @@ def render_rounded_video(
         subtitle_frames = []
 
         for i, seg in enumerate(asr_data.segments):
+            if cancel_token is not None:
+                cancel_token.check()
             # 根据布局确定主副文本
             if layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
                 primary, secondary = seg.text, ""
@@ -378,6 +384,8 @@ def render_rounded_video(
         total_batches = (len(subtitle_frames) + BATCH_SIZE - 1) // BATCH_SIZE
 
         for batch_idx in range(total_batches):
+            if cancel_token is not None:
+                cancel_token.check()
             start_idx = batch_idx * BATCH_SIZE
             end_idx = min((batch_idx + 1) * BATCH_SIZE, len(subtitle_frames))
             batch_frames = subtitle_frames[start_idx:end_idx]
@@ -436,19 +444,18 @@ def render_rounded_video(
                 cmd_str = subprocess.list2cmdline(cmd)
                 logger.debug(f"FFmpeg cmd: {cmd_str}")
 
-            result = subprocess.run(
+            returncode, _stdout, stderr = run_process(
                 cmd,
-                capture_output=True,
+                cancel_token=cancel_token,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                ),
             )
 
-            if result.returncode != 0:
-                logger.error(f"批次 {batch_idx + 1} 失败: {result.stderr}")
+            if returncode != 0:
+                logger.error(f"批次 {batch_idx + 1} 失败: {stderr}")
                 raise RuntimeError(f"Subtitle processing failed（批次 {batch_idx + 1}）")
 
             # 更新进度 (30-100%)

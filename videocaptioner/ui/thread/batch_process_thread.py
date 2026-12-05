@@ -43,16 +43,24 @@ class BatchProcessThread(QThread):
         self.is_running = False
         self.factory = TaskFactory()
         self.threads = []  # 保存所有创建的线程
+        # 被用户取消的任务。取消后不再启动下一阶段，也不回报"完成/失败"。
+        self._cancelled: set[str] = set()
+        # 只有真正退出程序时才置位；"清空列表"不清空它，
+        # 这样之后重新添加任务还能继续处理。
+        self._shutdown = False
 
     def add_task(self, task: BatchTask):
+        if self._shutdown:
+            return
+        self._cancelled.discard(task.file_path)
         self.task_queue.put(task)
         self.current_tasks[task.file_path] = task
+        self.is_running = True
         if not self.isRunning():
-            self.is_running = True
             self.start()
 
     def run(self):
-        while self.is_running:
+        while not self._shutdown:
             # 检查是否有正在运行的任务数量是否达到上限
             running_tasks = sum(
                 1
@@ -72,6 +80,8 @@ class BatchProcessThread(QThread):
 
     def _process_task(self, batch_task: BatchTask):
         try:
+            if batch_task.file_path in self._cancelled:
+                return
             batch_task.status = BatchTaskStatus.RUNNING
             self.task_progress.emit(
                 batch_task.file_path, 0, str(BatchTaskStatus.RUNNING)
@@ -92,23 +102,35 @@ class BatchProcessThread(QThread):
             batch_task.error_message = str(e)
             self.task_error.emit(batch_task.file_path, str(e))
 
+    def _forget_thread(self, batch_task: BatchTask):
+        """把已经结束的线程从列表里摘掉，避免 stop_all 时误等它们。"""
+        thread = batch_task.current_thread
+        if thread is not None and thread in self.threads:
+            self.threads.remove(thread)
+
     def _on_progress_wrapper(self, batch_task: BatchTask, progress: int, message: str):
         """进度信号包装器"""
+        if batch_task.file_path in self._cancelled:
+            return
         self.task_progress.emit(batch_task.file_path, progress, message)
 
     def _on_error_wrapper(self, batch_task: BatchTask, error: str):
         """错误信号包装器"""
+        self._forget_thread(batch_task)
+        if batch_task.file_path in self._cancelled:
+            return
         batch_task.status = BatchTaskStatus.FAILED
         batch_task.error_message = error
         self.task_error.emit(batch_task.file_path, error)
 
     def _on_finished_wrapper(self, batch_task: BatchTask, task=None):
         """完成信号包装器"""
+        self._forget_thread(batch_task)
+        if batch_task.file_path in self._cancelled:
+            return
         batch_task.status = BatchTaskStatus.COMPLETED
         batch_task.progress = 100
         self.task_completed.emit(batch_task.file_path)
-        if batch_task.current_thread in self.threads:
-            self.threads.remove(batch_task.current_thread)
 
     def _handle_transcribe_task(self, batch_task: BatchTask):
         # self.max_concurrent_tasks = 3
@@ -129,6 +151,8 @@ class BatchProcessThread(QThread):
             partial(self._on_finished_wrapper, batch_task)  # type: ignore
         )
 
+        if batch_task.file_path in self._cancelled:
+            return
         thread.start()
 
     def _handle_subtitle_task(self, batch_task: BatchTask):
@@ -151,6 +175,8 @@ class BatchProcessThread(QThread):
             partial(self._on_finished_wrapper, batch_task)  # type: ignore
         )
 
+        if batch_task.file_path in self._cancelled:
+            return
         thread.start()
 
     def _handle_trans_sub_task(self, batch_task: BatchTask):
@@ -172,6 +198,8 @@ class BatchProcessThread(QThread):
             partial(self._on_trans_sub_finished_wrapper, batch_task)
         )
 
+        if batch_task.file_path in self._cancelled:
+            return
         thread.start()
 
     def _on_trans_sub_progress_wrapper(
@@ -185,14 +213,22 @@ class BatchProcessThread(QThread):
         self, batch_task: BatchTask, task: TranscribeTask
     ):
         """转录+字幕任务转录完成包装器"""
-        if batch_task.current_thread in self.threads:
-            self.threads.remove(batch_task.current_thread)
+        self._forget_thread(batch_task)
+        # 用户在转录期间取消了：不要继续创建字幕任务
+        if batch_task.file_path in self._cancelled:
+            return
 
         # 创建字幕任务
         if not task.output_path:
             raise ValueError("Task output_path is None")
         subtitle_task = self.factory.create_subtitle_task(
-            task.output_path, batch_task.file_path, need_next_task=True
+            task.output_path,
+            batch_task.file_path,
+            need_next_task=True,
+            selected_audio_track_index=task.selected_audio_track_index,
+            source_word_timestamps=bool(
+                getattr(task.transcribe_config, "need_word_time_stamp", False)
+            ),
         )
         thread = SubtitleThread(subtitle_task)
         batch_task.current_thread = thread
@@ -231,6 +267,8 @@ class BatchProcessThread(QThread):
         thread.error.connect(partial(self._on_error_wrapper, batch_task))
         thread.finished.connect(partial(self.on_full_process_finished, batch_task))
 
+        if batch_task.file_path in self._cancelled:
+            return
         thread.start()
 
     def on_full_process_progress(
@@ -243,8 +281,9 @@ class BatchProcessThread(QThread):
 
     def on_full_process_finished(self, batch_task: BatchTask, task: TranscribeTask):
         """处理转录完成后开始字幕任务"""
-        if batch_task.current_thread in self.threads:
-            self.threads.remove(batch_task.current_thread)
+        self._forget_thread(batch_task)
+        if batch_task.file_path in self._cancelled:
+            return
 
         # 转录完成后创建字幕任务
         if not task.output_path:
@@ -253,6 +292,10 @@ class BatchProcessThread(QThread):
             task.output_path,
             batch_task.file_path,
             need_next_task=True,
+            selected_audio_track_index=task.selected_audio_track_index,
+            source_word_timestamps=bool(
+                getattr(task.transcribe_config, "need_word_time_stamp", False)
+            ),
         )
         thread = SubtitleThread(subtitle_task)
         batch_task.current_thread = thread
@@ -282,8 +325,9 @@ class BatchProcessThread(QThread):
         self, batch_task: BatchTask, video_path: str, subtitle_path: str
     ):
         """处理字幕完成后开始视频合成任务"""
-        if batch_task.current_thread in self.threads:
-            self.threads.remove(batch_task.current_thread)
+        self._forget_thread(batch_task)
+        if batch_task.file_path in self._cancelled:
+            return
 
         # 字幕完成后创建视频合成任务
         synthesis_task = self.factory.create_synthesis_task(video_path, subtitle_path)
@@ -309,26 +353,58 @@ class BatchProcessThread(QThread):
             progress_value = 66 + progress // 3  # 视频合成占最后34%进度
             self.task_progress.emit(batch_task.file_path, progress_value, message)
 
+    @staticmethod
+    def _stop_thread(thread):
+        """请求线程停止，绝不阻塞调用方。
+
+        以前这里用 QThread.terminate() / wait()：terminate() 会在工作线程
+        持有 GIL 时把它强杀，导致整个进程卡死；wait() 又会让 UI 线程一直
+        等转录或 ffmpeg 跑完。现在所有线程都支持协作式 stop()。
+        """
+        if thread is None:
+            return
+        stop = getattr(thread, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                logger.exception("停止任务线程失败")
+
+    def _remove_from_queue(self, file_path: str):
+        """只移除指定的排队任务，其他等待中的任务不受影响。"""
+        with self.task_queue.mutex:
+            kept = [t for t in self.task_queue.queue if t.file_path != file_path]
+            self.task_queue.queue.clear()
+            self.task_queue.queue.extend(kept)
+
     def stop_task(self, file_path: str):
-        if file_path in self.current_tasks:
-            task = self.current_tasks[file_path]
-            if task.current_thread:
-                if hasattr(task.current_thread, "stop"):
-                    task.current_thread.stop()  # type: ignore
-            del self.current_tasks[file_path]
-            # 从队列中移除任务
-            with self.task_queue.mutex:
-                self.task_queue.queue.clear()
+        """取消单个任务：置位标记后立即返回。"""
+        self._cancelled.add(file_path)
+        task = self.current_tasks.pop(file_path, None)
+        if task is not None:
+            self._stop_thread(task.current_thread)
+        # 从队列中移除这个任务（不要清空整个队列）
+        self._remove_from_queue(file_path)
 
     def stop_all(self):
-        self.is_running = False
-        # 停止所有线程
-        for thread in self.threads:
-            if hasattr(thread, "stop"):
-                thread.stop()  # type: ignore
-            thread.wait()  # 等待线程结束
-        self.threads.clear()
+        """取消所有任务并清空列表，立即返回，不阻塞 UI。"""
+        for path in list(self.current_tasks):
+            self._cancelled.add(path)
+        for task in list(self.current_tasks.values()):
+            self._stop_thread(task.current_thread)
         self.current_tasks.clear()
-        # 清空任务队列
+        self.threads.clear()
         with self.task_queue.mutex:
             self.task_queue.queue.clear()
+        self.is_running = False
+
+    def shutdown(self, timeout_ms: int = 300):
+        """退出程序时调用：取消全部任务，并给线程一点时间收尾。"""
+        live_threads = list(self.threads)
+        self.stop_all()
+        self._shutdown = True
+        for thread in live_threads:
+            if thread.isRunning():
+                thread.wait(timeout_ms)
+        if self.isRunning():
+            self.wait(timeout_ms)

@@ -1,5 +1,6 @@
 """LLM 连接测试工具"""
 
+import re
 from typing import Literal, Optional
 
 import openai
@@ -93,6 +94,9 @@ def get_available_models(base_url: str, api_key: str) -> list[str]:
         # 根据不同模型设置权重进行排序
         def get_model_weight(model_name: str) -> int:
             model_name = model_name.lower()
+            if "reason" in model_name:
+                # 思考模型会把整段推理算进输出 token，字幕翻译用不着
+                return -5
             if model_name.startswith(("gpt-5", "claude-4", "gemini-2", "gemini-3")):
                 return 10
             elif model_name.startswith(("gpt-4")):
@@ -101,9 +105,17 @@ def get_available_models(base_url: str, api_key: str) -> list[str]:
                 return 3
             return 0
 
-        sorted_models = sorted(
+        cleaned: list[str] = []
+        for model in sorted(
             [model.id for model in models], key=lambda x: (-get_model_weight(x), x)
-        )
+        ):
+            # 只保留每个模型的一个版本（去掉 -20250929 这类快照后缀），
+            # 列表短一点，用户也不容易点到旧快照。
+            base = re.sub(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$", "", model)
+            if base in cleaned:
+                continue
+            cleaned.append(base)
+        sorted_models = cleaned
         return sorted_models
     except Exception:
         return []

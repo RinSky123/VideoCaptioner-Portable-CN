@@ -46,8 +46,8 @@ class WhisperAPISettingWidget(QWidget):
         self.base_url_card = LineEditSettingCard(
             cfg.whisper_api_base,
             FIF.LINK,
-            self.tr("API Base URL"),
-            self.tr("输入 Whisper API Base URL"),
+            self.tr("接口地址"),
+            self.tr("输入 Whisper API 地址"),
             "https://api.openai.com/v1",
             self.setting_group,
         )
@@ -56,8 +56,8 @@ class WhisperAPISettingWidget(QWidget):
         self.api_key_card = LineEditSettingCard(
             cfg.whisper_api_key,
             FIF.FINGERPRINT,
-            self.tr("API Key"),
-            self.tr("输入 Whisper API Key"),
+            self.tr("API 密钥"),
+            self.tr("输入 Whisper API 密钥"),
             "sk-",
             self.setting_group,
         )
@@ -81,6 +81,13 @@ class WhisperAPISettingWidget(QWidget):
             [lang.value for lang in TranscribeLanguageEnum],
             self.setting_group,
         )
+
+        from videocaptioner.ui.common.display_names import (
+            LANGUAGE_NAMES_ZH,
+            localize_combo,
+        )
+
+        localize_combo(self.language_card.comboBox, LANGUAGE_NAMES_ZH)
 
         # 添加 Prompt
         self.prompt_card = LineEditSettingCard(
@@ -115,6 +122,7 @@ class WhisperAPISettingWidget(QWidget):
         self.setting_group.addSettingCard(self.language_card)
         self.setting_group.addSettingCard(self.prompt_card)
         self.setting_group.addSettingCard(self.check_connection_card)
+
 
         # 连接测试按钮信号
         self.check_connection_card.clicked.connect(self.on_check_connection)

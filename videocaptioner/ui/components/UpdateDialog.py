@@ -171,9 +171,47 @@ class UpdateDialog(MessageBoxBase):
 
         if ok:
             self.status_label.setText(
-                self.tr(f"{message}\n\n请关闭并重新启动程序，让更新生效。")
+                self.tr(f"{message}\n\n更新已写入，重启程序后生效。")
             )
-            self.yesButton.setEnabled(False)
+            # 把「开始更新」换成「立即重启」
+            try:
+                self.yesButton.clicked.disconnect()
+            except Exception:
+                pass
+            self.yesButton.setText(self.tr("立即重启"))
+            self.yesButton.setEnabled(True)
+            self.yesButton.clicked.connect(self._restart_app)
+            self.cancelButton.setText(self.tr("稍后重启"))
         else:
             self.status_label.setText(self.tr(f"更新未完成：{message}"))
             self.yesButton.setEnabled(True)
+
+    def _restart_app(self):
+        """启动一个新进程并退出当前进程。"""
+        import sys
+
+        from PyQt5.QtCore import QProcess
+        from PyQt5.QtWidgets import QApplication
+
+        from videocaptioner.core.utils.updater import portable_root
+
+        try:
+            root = portable_root()
+        except Exception:
+            root = Path(sys.executable).resolve().parent.parent
+
+        launcher = root / "VideoCaptioner.exe"
+        if launcher.is_file():
+            started = QProcess.startDetached(str(launcher), [])
+        else:
+            # 开发环境/异常情况下直接用当前解释器重跑入口脚本
+            script = root / "app" / "run_gui.py"
+            started = QProcess.startDetached(sys.executable, [str(script)])
+
+        if not started:
+            self.status_label.setText(
+                self.tr("自动重启失败，请手动关闭程序后重新打开。")
+            )
+            return
+
+        QApplication.quit()

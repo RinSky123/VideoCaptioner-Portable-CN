@@ -11,6 +11,7 @@ from typing import Callable, List, Optional, Tuple
 
 from pydub import AudioSegment
 
+from ..utils.cancellation import CancelToken
 from ..utils.logger import setup_logger
 from .asr_data import ASRData
 from .base import BaseASR
@@ -63,10 +64,12 @@ class ChunkedASR:
         chunk_length: int = DEFAULT_CHUNK_LENGTH_SEC,
         chunk_overlap: int = DEFAULT_CHUNK_OVERLAP_SEC,
         chunk_concurrency: int = DEFAULT_CHUNK_CONCURRENCY,
+        cancel_token: Optional[CancelToken] = None,
     ):
         self.asr_class = asr_class
         self.audio_path = audio_path
         self.asr_kwargs = asr_kwargs or {}
+        self.cancel_token = cancel_token
         self.chunk_length_ms = chunk_length * MS_PER_SECOND
         self.chunk_overlap_ms = chunk_overlap * MS_PER_SECOND
         self.chunk_concurrency = chunk_concurrency
@@ -182,6 +185,9 @@ class ChunkedASR:
         ) -> Tuple[int, ASRData]:
             """转录单个音频块 - 为每个块创建独立的 ASR 实例"""
             nonlocal last_overall
+            # 取消后不再启动新的分块，避免取消动作被后续分块拖住
+            if self.cancel_token is not None:
+                self.cancel_token.check()
             logger.debug(f"Transcribing chunk {idx+1}/{total_chunks} (offset={offset_ms}ms)")
 
             def chunk_callback(progress: int, message: str):

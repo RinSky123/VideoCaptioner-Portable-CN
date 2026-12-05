@@ -195,6 +195,8 @@ class SubtitleTableModel(QAbstractTableModel):
 
 class SubtitleInterface(QWidget):
     finished = pyqtSignal(str, str)
+    flow_progress = pyqtSignal(int, str)
+    flow_error = pyqtSignal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -446,6 +448,21 @@ class SubtitleInterface(QWidget):
         self.model.layoutChanged.emit()
         self.status_label.setText(self.tr("已加载文件"))
 
+    @staticmethod
+    def _find_sibling_video(subtitle_path: str) -> Optional[str]:
+        """找同目录、同文件名的视频，用于静音对齐。"""
+        if not subtitle_path:
+            return None
+        base = Path(subtitle_path).with_suffix("")
+        for ext in (
+            ".mp4", ".mkv", ".mov", ".m4v", ".avi",
+            ".flv", ".ts", ".webm", ".wmv", ".mpg", ".mpeg",
+        ):
+            candidate = base.with_suffix(ext)
+            if candidate.is_file():
+                return str(candidate)
+        return None
+
     def start_subtitle_optimization(self, need_create_task: bool = True) -> None:
         if self._is_processing():
             return
@@ -467,6 +484,12 @@ class SubtitleInterface(QWidget):
             if self.model._data:
                 ASRData.from_json(self.model._data).to_srt(save_path=self.subtitle_path)
             self.task = TaskFactory.create_subtitle_task(file_path=self.subtitle_path)
+            # 单独打开字幕时，如果同目录有同名视频，也拿来做静音对齐；
+            # 这样单独翻译/校对也能修正横跨静音的时间轴。
+            if not self.task.video_path:
+                sibling = self._find_sibling_video(self.subtitle_path)
+                if sibling:
+                    self.task.video_path = sibling
         if not self.task:
             self.start_button.setEnabled(True)
             self.cancel_button.hide()
@@ -525,10 +548,12 @@ class SubtitleInterface(QWidget):
             duration=INFOBAR_DURATION_ERROR,
             parent=self,
         )
+        self.flow_error.emit(str(error))
 
     def on_subtitle_optimization_progress(self, value: int, status: str) -> None:
         self.progress_bar.setValue(value)
         self.status_label.setText(status)
+        self.flow_progress.emit(value, status)
 
     def update_data(self, data):
         self.model.update_data(data)

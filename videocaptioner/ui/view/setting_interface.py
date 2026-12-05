@@ -43,6 +43,38 @@ from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSet
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
 
 
+def _localize_color_dialog() -> None:
+    """把 qfluentwidgets 颜色选择框里的英文文案换成中文。"""
+    from qfluentwidgets.components.dialog_box.color_dialog import ColorDialog
+
+    if getattr(ColorDialog, "_vc_zh_patched", False):
+        return
+    original_init = ColorDialog.__init__
+
+    def init(self, *args, **kwargs):
+        if len(args) >= 2 and args[1] in ("Choose color", "Select color"):
+            args = (args[0], "选择颜色") + args[2:]
+        original_init(self, *args, **kwargs)
+        self.yesButton.setText("确定")
+        self.cancelButton.setText("取消")
+        self.editLabel.setText("编辑颜色")
+        self.redLabel.setText("红")
+        self.greenLabel.setText("绿")
+        self.blueLabel.setText("蓝")
+        self.opacityLabel.setText("透明度")
+        for label in (
+            self.editLabel, self.redLabel, self.greenLabel,
+            self.blueLabel, self.opacityLabel,
+        ):
+            label.adjustSize()
+
+    ColorDialog.__init__ = init
+    ColorDialog._vc_zh_patched = True
+
+
+_localize_color_dialog()
+
+
 class SettingInterface(ScrollArea):
     """设置界面"""
 
@@ -195,6 +227,25 @@ class SettingInterface(ScrollArea):
             self.tr("更改应用程序的主题颜色"),
             self.personalGroup,
         )
+        # qfluentwidgets 自带卡片是英文文案，这里统一改成中文
+        self.themeColorCard.defaultRadioButton.setText(self.tr("默认颜色"))
+        self.themeColorCard.customRadioButton.setText(self.tr("自定义颜色"))
+        self.themeColorCard.customLabel.setText(self.tr("自定义颜色"))
+        self.themeColorCard.chooseColorButton.setText(self.tr("选择颜色"))
+        self.themeColorCard.choiceLabel.setText(
+            self.themeColorCard.buttonGroup.checkedButton().text()
+        )
+        self.videoRenderCard = OptionsSettingCard(
+            cfg.video_render_mode,
+            FIF.VIDEO,
+            self.tr("视频渲染"),
+            self.tr(
+                "GPU 渲染更流畅；出现黑屏/花屏时切回软件渲染"
+                "（重新进入检查字幕页生效）"
+            ),
+            texts=[self.tr("GPU（推荐）"), self.tr("软件渲染（兼容）")],
+            parent=self.personalGroup,
+        )
         self.zoomCard = OptionsSettingCard(
             cfg.dpiScale,
             FIF.ZOOM,
@@ -277,6 +328,7 @@ class SettingInterface(ScrollArea):
 
         self.personalGroup.addSettingCard(self.themeCard)
         self.personalGroup.addSettingCard(self.themeColorCard)
+        self.personalGroup.addSettingCard(self.videoRenderCard)
         self.personalGroup.addSettingCard(self.zoomCard)
         self.personalGroup.addSettingCard(self.languageCard)
 
@@ -360,7 +412,12 @@ class SettingInterface(ScrollArea):
                 "api_base_cfg": cfg.deepseek_api_base,
                 "model_cfg": cfg.deepseek_model,
                 "default_base": "https://api.deepseek.com/v1",
-                "default_models": ["deepseek-chat", "deepseek-reasoner"],
+                # 非思考模型在前：翻译字幕不需要推理，便宜且快
+                "default_models": [
+                    "deepseek-chat",
+                    "deepseek-v3.2",
+                    "deepseek-reasoner",
+                ],
             },
             LLMServiceEnum.OLLAMA: {
                 "prefix": "ollama",
@@ -411,8 +468,8 @@ class SettingInterface(ScrollArea):
             api_key_card = LineEditSettingCard(
                 config["api_key_cfg"],
                 FIF.FINGERPRINT,
-                self.tr("API Key"),
-                self.tr(f"输入您的 {service.value} API Key"),
+                self.tr("API 密钥"),
+                self.tr(f"输入您的 {service.value} API 密钥"),
                 "sk-" if service != LLMServiceEnum.OLLAMA else "",
                 self.llmGroup,
             )
@@ -422,8 +479,8 @@ class SettingInterface(ScrollArea):
             api_base_card = LineEditSettingCard(
                 config["api_base_cfg"],
                 FIF.LINK,
-                self.tr("Base URL"),
-                self.tr(f"输入 {service.value} Base URL"),
+                self.tr("接口地址"),
+                self.tr(f"输入 {service.value} 接口地址"),
                 config["default_base"],
                 self.llmGroup,
             )
@@ -487,8 +544,8 @@ class SettingInterface(ScrollArea):
         self.whisperApiBaseCard = LineEditSettingCard(
             cfg.whisper_api_base,
             FIF.LINK,
-            self.tr("Whisper API Base URL"),
-            self.tr("输入 Whisper API Base URL"),
+            self.tr("Whisper API 地址"),
+            self.tr("输入 Whisper API 地址"),
             "https://api.openai.com/v1",
             self.transcribeGroup,
         )
@@ -497,8 +554,8 @@ class SettingInterface(ScrollArea):
         self.whisperApiKeyCard = LineEditSettingCard(
             cfg.whisper_api_key,
             FIF.FINGERPRINT,
-            self.tr("Whisper API Key"),
-            self.tr("输入 Whisper API Key"),
+            self.tr("Whisper API 密钥"),
+            self.tr("输入 Whisper API 密钥"),
             "sk-",
             self.transcribeGroup,
         )
@@ -596,6 +653,10 @@ class SettingInterface(ScrollArea):
         # 初始化显示状态
         self.__onTranslatorServiceChanged(
             self.translatorServiceCard.comboBox.currentText()
+        )
+        # 翻译卡片创建后，再按当前 LLM 服务限制可选翻译服务
+        self.__onLLMServiceChanged(
+            self.llmServiceCard.comboBox.currentText()
         )
 
     def __initWidget(self):
@@ -880,6 +941,34 @@ class SettingInterface(ScrollArea):
         """处理LLM服务切换事件"""
         current_service = LLMServiceEnum(service)
 
+        # 非公益模型只保留「LLM 大模型翻译」，避免用户选到
+        # 还需要额外接口/密钥的翻译服务。
+        if hasattr(self, "translatorServiceCard"):
+            is_public = current_service == LLMServiceEnum.PUBLIC_FREE
+            all_translators = [
+                e.value for e in TranslatorServiceEnum
+            ]
+            allowed = (
+                all_translators
+                if is_public
+                else [TranslatorServiceEnum.OPENAI.value]
+            )
+            combo = self.translatorServiceCard.comboBox
+            current_translator = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(allowed)
+            target = (
+                current_translator
+                if current_translator in allowed
+                else TranslatorServiceEnum.OPENAI.value
+            )
+            combo.setCurrentText(target)
+            combo.blockSignals(False)
+            if str(cfg.translator_service.value) != target:
+                cfg.translator_service.value = TranslatorServiceEnum(target)
+            self.__onTranslatorServiceChanged(target)
+
         # 隐藏所有卡片
         for config in self.llm_service_configs.values():
             for card in config["cards"]:
@@ -905,6 +994,40 @@ class SettingInterface(ScrollArea):
         if current_service in self.llm_service_configs:
             for card in self.llm_service_configs[current_service]["cards"]:
                 card.setVisible(True)
+
+            # DeepSeek：思考类模型每次请求都按输出 token 计费，翻译字幕
+            # 用普通对话模型就够了，把便宜的放在最前面并提示一下。
+            if (
+                current_service == LLMServiceEnum.DEEPSEEK
+                and current_service in self.llm_service_configs
+            ):
+                combo = self.llm_service_configs[current_service]["model"].comboBox
+                if hasattr(combo, "setMaxVisibleItems"):
+                    combo.setMaxVisibleItems(8)
+                current = combo.currentText()
+                items = [combo.itemText(i) for i in range(combo.count())]
+                ordered = sorted(
+                    items,
+                    key=lambda name: (
+                        1 if "reason" in name.lower() else 0,
+                        items.index(name),
+                    ),
+                )
+                if ordered != items:
+                    combo.blockSignals(True)
+                    combo.setItems(ordered)
+                    combo.setCurrentText(current)
+                    combo.blockSignals(False)
+                if "reason" in current.lower():
+                    InfoBar.warning(
+                        self.tr("思考模型消耗较高"),
+                        self.tr(
+                            "deepseek-reasoner 每次请求都会先推理一遍，"
+                            "翻译字幕更容易烧余额；字幕翻译建议用 deepseek-chat"
+                        ),
+                        duration=5000,
+                        parent=self,
+                    )
 
             # 为OLLAMA和LM_STUDIO设置默认API Key
             service_config = self.llm_service_configs[current_service]
@@ -1100,6 +1223,17 @@ class LLMConnectionThread(QThread):
                 self.api_base, self.api_key, self.model
             )
             models = get_available_models(self.api_base, self.api_key)
+            # DeepSeek 这类服务把快照版本也列出来（deepseek-chat-20250929），
+            # 只保留去掉日期后缀后的模型名，列表更短
+            if models:
+                import re as _re
+
+                cleaned = []
+                for name in models:
+                    base = _re.sub(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$", "", name)
+                    if base not in cleaned:
+                        cleaned.append(base)
+                models = cleaned
             self.finished.emit(is_success, message, models)
         except Exception as e:
             self.error.emit(str(e))

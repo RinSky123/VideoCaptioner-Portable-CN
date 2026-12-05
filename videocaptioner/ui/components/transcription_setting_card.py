@@ -46,6 +46,7 @@ class TranscriptionSettingCard(QWidget):
 
         self.main_layout.addWidget(self.stacked_widget)
 
+
     def on_model_changed(self, value):
         # 切换对应的设置界面
         if value == TranscribeModelEnum.WHISPER_CPP.value:

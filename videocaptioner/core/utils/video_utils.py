@@ -16,6 +16,7 @@ from ..entities import (
 from ..subtitle.ass_renderer import render_ass_video
 from ..subtitle.ass_utils import auto_wrap_ass_file
 from ..subtitle.rounded_renderer import render_rounded_video
+from ..utils.cancellation import CancelToken, CancelledError, run_process
 from ..utils.logger import setup_logger
 
 if TYPE_CHECKING:
@@ -35,6 +36,67 @@ PresetType = Literal[
 ]
 
 logger = setup_logger("video_utils")
+
+
+def get_video_fps(path: str, default: float = 25.0) -> float:
+    """读取视频帧率，用于逐帧步进。失败时返回 default。"""
+    try:
+        from videocaptioner.core.subtitle.subtitle_extractor import ffprobe_path
+
+        exe = ffprobe_path()
+        if not exe:
+            return default
+        proc = subprocess.run(
+            [
+                exe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=r_frame_rate",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=(
+                getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            ),
+        )
+        raw = (proc.stdout or "").strip()
+        if "/" in raw:
+            num, den = raw.split("/", 1)
+            value = float(num) / float(den)
+        else:
+            value = float(raw)
+        return value if value > 0 else default
+    except Exception:
+        return default
+
+
+def get_media_duration_ms(path: str) -> int:
+    """读取媒体时长（毫秒）。
+
+    有视频轨时以视频轨时长为准：有些容器的音频轨比画面长（片尾
+    音乐、拼接残留），用容器总时长会把音频尾巴也算进字幕时长。
+    """
+    try:
+        from .transcoder import probe_media
+
+        info = probe_media(path)
+        video_durations = [
+            s.duration_ms for s in info.video_streams if s.duration_ms > 0
+        ]
+        if video_durations:
+            return max(video_durations)
+        return info.duration_ms
+    except Exception as e:
+        logger.warning("读取媒体时长失败：%s", e)
+        return 0
 
 
 @contextmanager
@@ -64,13 +126,19 @@ def temporary_subtitle_file(subtitle_path: str):
         Path(temp_path).unlink(missing_ok=True)
 
 
-def video2audio(input_file: str, output: str = "", audio_track_index: int = 0) -> bool:
+def video2audio(
+    input_file: str,
+    output: str = "",
+    audio_track_index: int = 0,
+    cancel_token: Optional[CancelToken] = None,
+) -> bool:
     """使用 ffmpeg 将视频转换为音频
 
     Args:
         input_file: 输入视频文件路径
         output: 输出音频文件路径
         audio_track_index: 要提取的音轨索引，默认为 0（第一 audio tracks）
+        cancel_token: 取消标记，用户取消任务时尽快结束 ffmpeg
 
     Returns:
         转换是否成功
@@ -98,31 +166,26 @@ def video2audio(input_file: str, output: str = "", audio_track_index: int = 0) -
     logger.debug(f"Audio conversion cmd: {' '.join(cmd)}")
 
     try:
-        result = subprocess.run(
+        returncode, stdout, stderr = run_process(
             cmd,
-            capture_output=True,
-            check=True,
+            cancel_token=cancel_token,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=(
-                getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            ),
         )
-        if result.returncode == 0 and Path(output).is_file():
+        if returncode == 0 and Path(output).is_file():
             logger.debug("Audio conversion complete")
             return True
         else:
             logger.error("Audio conversion failed")
+            logger.error(f"Return code: {returncode}")
+            if stderr:
+                logger.error(f"stderr: {stderr}")
             return False
-    except subprocess.CalledProcessError as e:
-        logger.error("FFmpeg execution failed")
-        logger.error(f"Return code: {e.returncode}")
-        logger.error(f"Command: {' '.join(e.cmd)}")
-        if e.stdout:
-            logger.error(f"stdout: {e.stdout}")
-        if e.stderr:
-            logger.error(f"stderr: {e.stderr}")
-        return False
+    except CancelledError:
+        raise
     except Exception as e:
         logger.exception(f"音频转换出错: {str(e)}")
         return False
@@ -189,6 +252,7 @@ def add_subtitles(
     vcodec: str = "libx264",
     soft_subtitle: bool = False,
     progress_callback: Optional[Callable] = None,
+    cancel_token: Optional[CancelToken] = None,
 ) -> None:
     assert Path(input_file).is_file(), "输入文件不存在"
     assert Path(subtitle_file).is_file(), "字幕文件不存在"
@@ -224,30 +288,23 @@ def add_subtitles(
                 output,
             ]
             logger.debug(f"FFmpeg soft subtitle cmd: {' '.join(cmd)}")
-            try:
-                subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    check=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=(
-                        getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                        if os.name == "nt"
-                        else 0
-                    ),
-                )
-                logger.debug("Soft subtitle added")
-            except subprocess.CalledProcessError as e:
+            returncode, stdout, stderr = run_process(
+                cmd,
+                cancel_token=cancel_token,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if returncode != 0:
                 logger.error("FFmpeg soft subtitle failed")
-                logger.error(f"Return code: {e.returncode}")
-                logger.error(f"Command: {' '.join(e.cmd)}")
-                if e.stdout:
-                    logger.error(f"stdout: {e.stdout}")
-                if e.stderr:
-                    logger.error(f"stderr: {e.stderr}")
-                raise
+                logger.error(f"Return code: {returncode}")
+                logger.error(f"Command: {' '.join(cmd)}")
+                if stderr:
+                    logger.error(f"stderr: {stderr}")
+                raise Exception(f"FFmpeg Return code: {returncode}")
+            logger.debug("Soft subtitle added")
         else:
             # 使用硬字幕
             subtitle_path_escaped = (
@@ -313,6 +370,9 @@ def add_subtitles(
                 current_time = 0
 
                 while True:
+                    if cancel_token is not None and cancel_token.cancelled:
+                        process.kill()
+                        raise CancelledError("任务已取消")
                     output_line = process.stderr.readline()
                     if not output_line or (process.poll() is not None):
                         break
@@ -356,6 +416,11 @@ def add_subtitles(
                     raise Exception(f"FFmpeg Return code: {return_code}")
                 logger.debug("Video synthesis complete")
 
+            except CancelledError:
+                if process and process.poll() is None:
+                    process.kill()
+                logger.info("视频合成已取消")
+                raise
             except subprocess.SubprocessError as e:
                 logger.error("FFmpeg process error")
                 logger.error(f"Error: {str(e)}")
@@ -544,6 +609,7 @@ def add_subtitles_with_style(
     crf: int = 23,
     preset: PresetType = "medium",
     progress_callback: Optional[Callable] = None,
+    cancel_token: Optional[CancelToken] = None,
 ) -> None:
     """
     根据渲染模式选择合成方式
@@ -561,8 +627,11 @@ def add_subtitles_with_style(
         progress_callback: 进度回调
     """
 
-    if render_mode == SubtitleRenderModeEnum.ROUNDED_BG:
-        # 圆角背景模式
+    if render_mode == SubtitleRenderModeEnum.ROUNDED_BG and rounded_style:
+        # 圆角背景模式：只有确实带了样式配置才画背景。
+        # 未勾选「使用预设样式」时 rounded_style 是 None，如果仍然走
+        # 这里，渲染器会退回 RoundedBgStyle 默认值（深灰底 + 默认字体），
+        # 于是没选样式反而出现一块灰底。这种情况必须走普通 ASS 字幕。
         render_rounded_video(
             video_path=video_path,
             asr_data=asr_data,
@@ -572,6 +641,7 @@ def add_subtitles_with_style(
             crf=crf,
             preset=preset,
             progress_callback=progress_callback,
+            cancel_token=cancel_token,
         )
     else:
         # ASS 样式模式
@@ -584,4 +654,5 @@ def add_subtitles_with_style(
             crf=crf,
             preset=preset,
             progress_callback=progress_callback,
+            cancel_token=cancel_token,
         )

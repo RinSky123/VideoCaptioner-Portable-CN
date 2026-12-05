@@ -1,6 +1,7 @@
 """翻译器基类"""
 
 import atexit
+import threading
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List, Optional
@@ -31,6 +32,9 @@ class BaseTranslator(ABC):
         self.update_callback = update_callback
         self.executor = None
         self._cache = get_translate_cache()
+        # 本次任务里已译好的原文 → 译文，用来交叉补齐漏译
+        self._done_by_text = {}
+        self._done_lock = threading.Lock()
 
         self._init_thread_pool()
 
@@ -119,6 +123,30 @@ class BaseTranslator(ABC):
         lang = self.target_language.value
         return f"{class_name}:{chunk_key}:{lang}"
 
+    def _fill_from_sibling(self, chunk: List[SubtitleProcessData]) -> int:
+        """找出本块里因「原文回退」被判失败的条目。
+
+        如果别的块里有完全相同的原文、而且那里已经译好了，就直接拿来用。
+        """
+        wanted = {
+            (data.original_text or "").strip(): data
+            for data in chunk
+            if (data.original_text or "").strip()
+            and not (data.translated_text or "").strip()
+        }
+        if not wanted:
+            return 0
+        filled = 0
+        with self._done_lock:
+            siblings = dict(self._done_by_text)
+        for text, data in wanted.items():
+            translated = siblings.get(text)
+            if translated:
+                data.translated_text = translated
+                data.cacheable = True
+                filled += 1
+        return filled
+
     def _safe_translate_chunk(
         self, chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
@@ -131,24 +159,43 @@ class BaseTranslator(ABC):
                 # Graceful degradation: corrupted cache (e.g. old pickle from app→videocaptioner rename)
                 cached_result = None
                 self._cache.delete(cache_key)
-            # 旧版本会把失败（译文全为空）的结果也写入缓存，这里视为未命中
+            # 旧版本会把失败（译文为空/原文回退）的结果也写入缓存，这里视为未命中
             if cached_result is not None:
                 if all(
                     (getattr(d, "translated_text", "") or "").strip()
+                    and getattr(d, "cacheable", True)
                     for d in cached_result
                 ):
                     return cached_result
-                logger.warning("Ignoring cached translation with empty results")
+                logger.warning("Ignoring cached translation with empty/unreliable results")
                 self._cache.delete(cache_key)
 
             result = self._translate_chunk(chunk)
+
+            # 译空的条目用另一块「已译好」的原文交叉补齐：两块的词语
+            # 互不相同，模型无法把原文原样填回去，补上的就是真译文，
+            # 而且不需要再发一次整块请求（思考类模型重发最烧钱）。
+            filled = self._fill_from_sibling(result)
+            if filled:
+                logger.info("交叉补齐 %d 条漏译，省掉一次重发", filled)
+
+            with self._done_lock:
+                for data in result:
+                    text = (data.original_text or "").strip()
+                    translated = (data.translated_text or "").strip()
+                    if text and translated and text != translated:
+                        self._done_by_text.setdefault(text, str(data.translated_text))
 
             if self.update_callback:
                 self.update_callback(result)
 
             # 只缓存完整结果：部分失败（译文为空）时不能落盘，
             # 否则一次网络抖动会让这段字幕在 7 天内一直翻译不出来。
-            if all((data.translated_text or "").strip() for data in result):
+            if all(
+                (data.translated_text or "").strip()
+                and getattr(data, "cacheable", True)
+                for data in result
+            ):
                 self._cache.set(cache_key, result, expire=86400 * 7)
             else:
                 logger.warning(

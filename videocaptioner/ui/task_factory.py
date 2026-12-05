@@ -1,14 +1,16 @@
 import datetime
+import json
 from pathlib import Path
 from typing import Optional
 
-from videocaptioner.config import MODEL_PATH
+from videocaptioner.config import MODEL_PATH, SUBTITLE_STYLE_PATH
 from videocaptioner.core.entities import (
     LANGUAGES,
     FullProcessTask,
     LLMServiceEnum,
     TranscribeLanguageEnum,
     SubtitleConfig,
+    SubtitleRenderModeEnum,
     SubtitleTask,
     SynthesisConfig,
     SynthesisTask,
@@ -64,7 +66,38 @@ class TaskFactory:
 
     @staticmethod
     def get_rounded_style() -> dict:
-        """获取圆角背景样式配置 (from UI cfg overrides)"""
+        """获取圆角背景样式配置。
+
+        优先读「字幕样式」页当前选中的样式文件。
+        只读 cfg 会出现"预览是 A、合成出来是 B"的问题：
+        加载样式时只刷新了界面控件，cfg 里可能还是旧值。
+        """
+        keys = (
+            "font_name",
+            "font_size",
+            "bg_color",
+            "text_color",
+            "corner_radius",
+            "padding_h",
+            "padding_v",
+            "margin_bottom",
+            "line_spacing",
+            "letter_spacing",
+        )
+        try:
+            name = (cfg.subtitle_style_name.value or "default").strip()
+            path = Path(SUBTITLE_STYLE_PATH) / f"rounded-{name}.json"
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if data.get("mode") in (None, "rounded"):
+                    style = {
+                        key: data[key] for key in keys if key in data
+                    }
+                    if style:
+                        return style
+        except Exception:
+            pass
+
         return {
             "font_name": cfg.rounded_bg_font_name.value,
             "font_size": cfg.rounded_bg_font_size.value,
@@ -90,7 +123,10 @@ class TaskFactory:
 
         # 构建输出路径
         if need_next_task:
-            need_word_time_stamp = cfg.need_split.value
+            # 总是请求词级时间戳：断句需要真实的停顿位置。
+            # 否则日文等语言的整段话里，两个人说话之间的停顿
+            # 在句子级时间戳里根本看不到，怎么调阈值都分不开。
+            need_word_time_stamp = True
             output_path = str(
                 Path(cfg.work_dir.value)
                 / file_name
@@ -126,6 +162,8 @@ class TaskFactory:
             faster_whisper_prompt=cfg.faster_whisper_prompt.value,
             # 换人停顿阈值：超过就断句，避免两个人说的话并成一句
             faster_whisper_max_gap_ms=cfg.speaker_gap_ms.value,
+            # 单行字幕最大长度：中日韩按字，其它语言按单词
+            max_line_length=cfg.max_line_length.value,
         )
 
         task = TranscribeTask(
@@ -145,20 +183,24 @@ class TaskFactory:
         video_path: Optional[str] = None,
         need_next_task: bool = False,
         task_id: Optional[str] = None,
+        selected_audio_track_index: int = 0,
+        source_word_timestamps: bool = False,
     ) -> SubtitleTask:
         """创建字幕任务"""
         output_name = (
             Path(file_path).stem.replace("【原始字幕】", "").replace("【下载字幕】", "")
         )
-        # 只在需要翻译时添加翻译服务后缀
-        suffix = (
-            f"-{cfg.translator_service.value.value}" if cfg.need_translate.value else ""
-        )
 
-        # 统一输出 SRT；实际文件名在保存时按语言标注重新生成
-        output_path = str(
-            Path(file_path).parent / f"【字幕】{output_name}{suffix}.srt"
-        )
+        # 统一输出 SRT。
+        # - 从视频开始的任务：与视频同名，不加任何前后缀
+        # - 单独处理字幕文件：保持原字幕名（翻译时由保存逻辑追加语言后缀）
+        if video_path:
+            base_name = Path(video_path).stem
+            output_dir = Path(video_path).parent
+        else:
+            base_name = output_name
+            output_dir = Path(file_path).parent
+        output_path = str(output_dir / f"{base_name}.srt")
 
         # 根据当前选择的LLM服务获取对应的配置
         current_service = cfg.llm_service.value
@@ -235,9 +277,10 @@ class TaskFactory:
             # 字幕布局、样式
             subtitle_layout=cfg.subtitle_layout.value,  # Now returns SubtitleLayoutEnum
             subtitle_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value),
-            # 字幕分割
-            max_word_count_cjk=cfg.max_word_count_cjk.value,
-            max_word_count_english=cfg.max_word_count_english.value,
+            # 字幕分割：统一使用「单行最大长度」。
+            # 中日韩按字、其它语言按单词，所以两个上限取同一个值。
+            max_word_count_cjk=cfg.max_line_length.value,
+            max_word_count_english=cfg.max_line_length.value,
             need_split=cfg.need_split.value,
             split_type=cfg.split_type.value,
             speaker_gap_ms=cfg.speaker_gap_ms.value,
@@ -256,9 +299,11 @@ class TaskFactory:
             queued_at=datetime.datetime.now(),
             subtitle_path=file_path,
             video_path=video_path,
+            selected_audio_track_index=selected_audio_track_index,
             output_path=output_path,
             subtitle_config=config,
             need_next_task=need_next_task,
+            source_word_timestamps=source_word_timestamps,
         )
         if task_id:
             task.task_id = task_id
@@ -276,12 +321,19 @@ class TaskFactory:
             Path(video_path).parent / f"【卡卡】{Path(video_path).stem}.mp4"
         )
 
-        # 只有启用样式时才传入样式配置
+        # 只有启用样式时才传入样式配置。
+        # 未启用样式时必须同时退回普通 ASS 渲染：否则 render_mode 还是
+        # 上次选的「圆角背景」，渲染器拿不到样式就会用默认深灰底。
         use_style = cfg.use_subtitle_style.value
+        render_mode = (
+            cfg.subtitle_render_mode.value
+            if use_style
+            else SubtitleRenderModeEnum.ASS_STYLE
+        )
         config = SynthesisConfig(
             need_video=cfg.need_video.value,
             soft_subtitle=cfg.soft_subtitle.value,
-            render_mode=cfg.subtitle_render_mode.value,
+            render_mode=render_mode,
             video_quality=cfg.video_quality.value,
             subtitle_layout=cfg.subtitle_layout.value,
             ass_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value) if use_style else "",

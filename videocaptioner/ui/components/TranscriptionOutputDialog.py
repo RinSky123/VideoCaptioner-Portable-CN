@@ -26,6 +26,10 @@ class TranscriptionSettingDialog(MessageBoxBase):
             texts=[fmt.value for fmt in TranscribeOutputFormatEnum],
             parent=self,
         )
+        combo = self.output_format_card.comboBox
+        for i in range(combo.count()):
+            if combo.itemText(i) == "All":
+                combo.setItemText(i, "全部（SRT/ASS/VTT/TXT）")
         self.output_format_card.setMinimumWidth(420)
 
         # 添加到布局

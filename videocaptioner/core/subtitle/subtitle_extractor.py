@@ -62,6 +62,43 @@ _LANG_NAMES = {
     "vi": "越南语", "vie": "越南语",
 }
 
+_LANG_NAMES_EN = {
+    "chi": "Chinese", "zho": "Chinese", "zh": "Chinese", "cmn": "Chinese",
+    "en": "English", "eng": "English",
+    "ja": "Japanese", "jpn": "Japanese",
+    "ko": "Korean", "kor": "Korean",
+    "fr": "French", "fre": "French", "fra": "French",
+    "de": "German", "ger": "German", "deu": "German",
+    "es": "Spanish", "spa": "Spanish",
+    "ru": "Russian", "rus": "Russian",
+    "pt": "Portuguese", "por": "Portuguese",
+    "it": "Italian", "ita": "Italian",
+    "th": "Thai", "tha": "Thai",
+    "vi": "Vietnamese", "vie": "Vietnamese",
+}
+
+
+def _language_display(code: str, title: str = "") -> str:
+    """原文件默认名称 + 括号里的中文名，例如 English（英语）。"""
+    chinese = (
+        "未标注语言"
+        if not code or code == "und"
+        else _LANG_NAMES.get(code.lower(), code)
+    )
+    default_name = (title or "").strip()
+    if default_name.lower() in _LANG_NAMES_EN:
+        default_name = _LANG_NAMES_EN[default_name.lower()]
+    if not default_name:
+        default_name = _LANG_NAMES_EN.get((code or "").lower(), "")
+    if not default_name:
+        return chinese
+    # 轨道名本身已经是中文时不再重复加中文括号
+    if any("一" <= ch <= "鿿" for ch in default_name):
+        return default_name
+    if default_name == chinese or (chinese != "未标注语言" and chinese in default_name):
+        return default_name
+    return f"{default_name}（{chinese}）"
+
 
 @dataclass
 class SubtitleTrack:
@@ -85,6 +122,11 @@ class SubtitleTrack:
         if not self.language or self.language == "und":
             return "未标注语言"
         return _LANG_NAMES.get(self.language.lower(), self.language)
+
+    @property
+    def language_display(self) -> str:
+        """表格里显示的语言：原文件默认名称（中文名）。"""
+        return _language_display(self.language, self.title)
 
     def display_name(self) -> str:
         """给用户看的完整描述。"""
@@ -188,7 +230,8 @@ def list_subtitle_tracks(video_path: str) -> List[SubtitleTrack]:
                 subtitle_ordinal=ordinal,
                 codec=codec,
                 language=(tags.get("language") or "").strip(),
-                title=(tags.get("title") or "").strip(),
+                # MKV 用 title，MP4/MOV 把标题写在 name 里
+                title=(tags.get("title") or tags.get("name") or "").strip(),
                 is_default=bool(disposition.get("default")),
                 is_forced=bool(disposition.get("forced")),
                 is_image_based=codec in _IMAGE_BASED_CODECS,
@@ -292,6 +335,130 @@ def extract_track(
             pass
 
 
+def _reserve_output_paths(
+    video: Path, tracks: List[SubtitleTrack]
+) -> List[Path]:
+    """给一批字幕轨预留互不冲突的输出路径。"""
+    used = set()
+    paths: List[Path] = []
+    for track in tracks:
+        base = f"{video.stem}-{track.language_label}"
+        candidate = video.parent / f"{base}.srt"
+        index = 2
+        while candidate.exists() or candidate.name.lower() in used:
+            candidate = video.parent / f"{base} ({index}).srt"
+            index += 1
+        used.add(candidate.name.lower())
+        paths.append(candidate)
+    return paths
+
+
+def extract_tracks(
+    video_path: str,
+    tracks: List[SubtitleTrack],
+    progress: Optional[Callable[[str], None]] = None,
+) -> tuple[List[Path], List[str]]:
+    """一次 ffmpeg 进程导出多条字幕轨。
+
+    逐条调用 extract_track 时，每条轨都要重新读一遍整个视频；
+    35 条字幕的 1.3GB MKV 大约要 100 秒。批量输出只解复用一次，
+    同样文件实测不到 1 秒，避免「全部提取」长时间等待。
+    """
+    skipped: List[str] = []
+    text_tracks = [
+        track for track in tracks if not track.is_image_based
+    ]
+    for track in tracks:
+        if track.is_image_based:
+            skipped.append(f"{track.display_name()}：图形字幕，不支持")
+
+    if not text_tracks:
+        return [], skipped
+
+    ffmpeg = ffmpeg_path()
+    if not ffmpeg:
+        raise RuntimeError("找不到 ffmpeg，无法提取字幕")
+
+    video = Path(video_path)
+    if not video.is_file():
+        raise FileNotFoundError(f"文件不存在：{video_path}")
+
+    outputs = _reserve_output_paths(video, text_tracks)
+    temp_paths: List[Path] = []
+    for out in outputs:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            suffix=".srt", dir=str(out.parent)
+        )
+        os.close(fd)
+        temp_paths.append(Path(temp_name))
+
+    cmd = [ffmpeg, "-v", "error", "-y", "-i", str(video)]
+    for track, temp_path in zip(text_tracks, temp_paths):
+        cmd += [
+            "-map", f"0:{track.index}",
+            "-c:s", "srt",
+            "-f", "srt",
+            str(temp_path),
+        ]
+
+    if progress:
+        progress(f"正在批量提取 {len(text_tracks)} 条字幕…")
+
+    try:
+        result = _run_hidden(cmd, timeout=600)
+        if result.returncode != 0:
+            # 批量失败时退回逐条模式，至少能把能提取的轨道救回来
+            logger.warning(
+                "批量提取失败，改用逐条模式：%s",
+                (result.stderr or "").strip()[:300],
+            )
+            saved: List[Path] = []
+            for track in text_tracks:
+                try:
+                    saved.append(
+                        extract_track(video_path, track, progress=progress)
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "提取失败 %s: %s", track.display_name(), e
+                    )
+                    skipped.append(f"{track.display_name()}：{e}")
+            return saved, skipped
+
+        saved = []
+        for track, out, temp_path in zip(
+            text_tracks, outputs, temp_paths
+        ):
+            try:
+                text = temp_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError as e:
+                skipped.append(f"{track.display_name()}：{e}")
+                continue
+            if not text.strip():
+                skipped.append(
+                    f"{track.display_name()}：提取结果为空，"
+                    "这条字幕轨可能没有实际内容"
+                )
+                continue
+            out.write_text(_strip_ass_tags(text), encoding="utf-8")
+            saved.append(out)
+            if progress:
+                progress(f"已保存：{out.name}")
+            logger.info(
+                "字幕已提取：%s -> %s", track.display_name(), out
+            )
+        return saved, skipped
+    finally:
+        for temp_path in temp_paths:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _strip_ass_tags(text: str) -> str:
     """去掉混进 SRT 的 ASS 样式标记，如 {\\an8}、{\\i1}。"""
     text = re.sub(r"\{\\[^}]*\}", "", text)
@@ -312,16 +479,4 @@ def extract_all_text_tracks(
         (成功的文件列表, 跳过的说明列表)
     """
     tracks = list_subtitle_tracks(video_path)
-    saved: List[Path] = []
-    skipped: List[str] = []
-
-    for track in tracks:
-        if track.is_image_based:
-            skipped.append(f"{track.display_name()}：图形字幕，不支持")
-            continue
-        try:
-            saved.append(extract_track(video_path, track, progress=progress))
-        except Exception as e:
-            skipped.append(f"{track.display_name()}：{e}")
-
-    return saved, skipped
+    return extract_tracks(video_path, tracks, progress=progress)

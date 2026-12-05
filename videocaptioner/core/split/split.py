@@ -48,7 +48,7 @@ RULE_MIN_SEGMENT_SIZE = 4  # 规则分割最小Segments大小
 # 不管是一个人还是两个人在说 —— 停顿本身就是天然的句子边界。
 # 这是"几句话被并进同一句"的直接原因：以前无论间隔多大，
 # 只要合起来没超过字数上限就会被拼成一条。
-PAUSE_SPLIT_MS = 1000
+PAUSE_SPLIT_MS = 500
 
 # 常见词分割
 PREFIX_WORD_RATIO = 0.6  # 前缀词分割比例
@@ -78,14 +78,29 @@ def preprocess_segments(
     """
     new_segments = []
     for seg in segments:
-        if not is_pure_punctuation(seg.text):
-            text = seg.text.strip()
-            # 检查是否为需要空格分隔的语言（不包括CJK）
-            if is_space_separated_language(text):
-                if need_lower:
-                    text = text.lower()
-                seg.text = text + " "
-            new_segments.append(seg)
+        text = (seg.text or "").strip()
+        if not text:
+            continue
+        # 标点单独成段时不要丢掉，否则句末标点消失，
+        # 下游就无法在".?!。！？"处断句，几句会被合成一条。
+        if is_pure_punctuation(text):
+            if new_segments:
+                new_segments[-1].text = (
+                    new_segments[-1].text.rstrip() + text
+                )
+                new_segments[-1].end_time = max(
+                    new_segments[-1].end_time, seg.end_time
+                )
+            continue
+
+        # 检查是否为需要空格分隔的语言（不包括CJK）
+        if is_space_separated_language(text):
+            if need_lower:
+                text = text.lower()
+            seg.text = text + " "
+        else:
+            seg.text = text
+        new_segments.append(seg)
     return new_segments
 
 
@@ -574,11 +589,50 @@ class SubtitleSplitter:
         result_segs.sort(key=lambda seg: seg.start_time)
         return result_segs
 
+    # 句末标点：中/日文句号、问号、感叹号、省略号，以及英文句点。
+    # 这些位置是天然的句子边界，优先在这里断开。
+    SENTENCE_END_CHARS = "。！？!?…."
+
     def _merge_block_by_length(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
         """把一块内部连续的词合并成不超过字数上限的字幕。
 
         只在"同一段连续语音"内部合并，不会跨越停顿。
+        句末标点（。！？…）会优先断开，保证一句话就是一条字幕。
         """
+        if not segments:
+            return []
+
+        # 1. 先按句末标点切分
+        sentence_groups = self._split_by_sentence_end(segments)
+        if len(sentence_groups) > 1:
+            result = []
+            for group in sentence_groups:
+                result.extend(self._pack_block(group))
+            return result
+
+        return self._pack_block(segments)
+
+    @classmethod
+    def _split_by_sentence_end(
+        cls, segments: List[ASRDataSeg]
+    ) -> List[List[ASRDataSeg]]:
+        """在句末标点之后切开；没有标点时返回一个整体。"""
+        groups: List[List[ASRDataSeg]] = []
+        current: List[ASRDataSeg] = []
+        enders = tuple(cls.SENTENCE_END_CHARS)
+
+        for seg in segments:
+            current.append(seg)
+            if seg.text.rstrip().endswith(enders):
+                groups.append(current)
+                current = []
+
+        if current:
+            groups.append(current)
+        return groups
+
+    def _pack_block(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
+        """不跨越句末标点，仅按字数上限把一块词打包成字幕。"""
         if not segments:
             return []
 
@@ -619,8 +673,8 @@ class SubtitleSplitter:
             if split_index <= 0 or split_index >= n - 1:
                 split_index = n // 2
 
-        first = self._merge_block_by_length(segments[: split_index + 1])
-        second = self._merge_block_by_length(segments[split_index + 1 :])
+        first = self._pack_block(segments[: split_index + 1])
+        second = self._pack_block(segments[split_index + 1 :])
         return first + second
 
     def _merge_processed_segments(

@@ -49,7 +49,8 @@ class TranslatorFactory:
                     thread_num=thread_num,
                     batch_num=batch_num,
                     target_language=target_language,
-                    timeout=20,
+                    # 谷歌连不上时要尽快回退到必应，不要每批等 20 秒
+                    timeout=10,
                     update_callback=update_callback,
                 )
             elif translator_type == TranslatorType.BING:
@@ -66,7 +67,7 @@ class TranslatorFactory:
                     thread_num=thread_num,
                     batch_num=batch_num,
                     target_language=target_language,
-                    timeout=20,
+                    timeout=8,
                     update_callback=update_callback,
                 )
         except Exception as e:

@@ -4,12 +4,15 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
+    QScrollArea,
+    QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
+    SegmentedWidget,
     ComboBox,
     ComboBoxSettingCard,
     HyperlinkButton,
@@ -234,8 +237,31 @@ class WhisperCppDownloadDialog(MessageBoxBase):
         """设置UI"""
         layout = QVBoxLayout()
         self._setup_program_section(layout)
-        layout.addSpacing(20)
-        self._setup_model_section(layout)
+        layout.addSpacing(16)
+        # 模型较多时整页滚动，不压缩表格行数
+        page_scroll = QScrollArea()
+        page_scroll.setFixedHeight(500)
+        page_scroll.setWidgetResizable(True)
+        page_scroll.setFrameShape(QScrollArea.NoFrame)
+        page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
+        page_scroll.setStyleSheet(
+            "QScrollArea{background: transparent; border: none;}"
+            "QScrollBar:vertical{background: transparent; width: 8px; margin: 0;}"
+            "QScrollBar::handle:vertical{background: rgba(128,128,128,0.35);"
+            "border-radius: 4px; min-height: 24px;}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height: 0;}"
+            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical"
+            "{background: transparent;}"
+        )
+        page = QWidget()
+        page.setStyleSheet("QWidget{background: transparent}")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        self._setup_model_section(page_layout)
+        page_layout.addSpacing(12)
+        page_layout.addStretch(1)
+        page_scroll.setWidget(page)
+        layout.addWidget(page_scroll)
         self._setup_progress_section(layout)
 
         self.viewLayout.addLayout(layout)
@@ -286,6 +312,20 @@ class WhisperCppDownloadDialog(MessageBoxBase):
         self._populate_model_table()
         layout.addWidget(self.model_table)
 
+    def _on_component_busy(self, busy: bool):
+        WhisperCppDownloadDialog.is_downloading = busy
+        self._set_all_download_buttons_enabled(not busy)
+        if busy:
+            self.progress_bar.show()
+            self.progress_label.show()
+        else:
+            self.progress_bar.hide()
+            self.progress_label.hide()
+
+    def _on_component_progress(self, value: int, message: str):
+        self.progress_bar.setValue(max(0, min(100, int(value))))
+        self.progress_label.setText(str(message)[:120])
+
     def _create_model_table(self):
         """创建模型表格"""
         table = TableWidget(self)
@@ -318,9 +358,13 @@ class WhisperCppDownloadDialog(MessageBoxBase):
 
         # 设置表格高度
         header_height = 20
-        max_visible_rows = 6
+        max_visible_rows = len(WHISPER_CPP_MODELS)
         table_height = row_height * max_visible_rows + header_height + 15
-        table.setFixedHeight(table_height)
+        # 行数固定，不需要滚动条：整张表全部显示，避免右边多出一条竖条
+        table.verticalHeader().setVisible(False)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
+        table.setFixedHeight(table_height + 6)
 
         return table
 
@@ -382,6 +426,8 @@ class WhisperCppDownloadDialog(MessageBoxBase):
 
     def _download_model(self, row):
         """下载选中的模型"""
+        if row >= len(WHISPER_CPP_MODELS):
+            return
         if WhisperCppDownloadDialog.is_downloading:
             InfoBar.warning(
                 self.tr("下载进行中"),
@@ -501,6 +547,10 @@ class WhisperCppDownloadDialog(MessageBoxBase):
                 if download_btn:
                     download_btn.setEnabled(enabled)
 
+    def closeEvent(self, event):
+        WhisperCppDownloadDialog.is_downloading = False
+        super().closeEvent(event)
+
     def _open_model_folder(self):
         """打开模型文件夹"""
         if os.path.exists(MODEL_PATH):
@@ -560,6 +610,15 @@ class WhisperCppSettingWidget(QWidget):
             self.setting_group,
         )
 
+        from videocaptioner.ui.common.display_names import (
+            LANGUAGE_NAMES_ZH,
+            WHISPER_CPP_MODEL_NAMES_ZH,
+            localize_combo,
+        )
+
+        localize_combo(self.model_card.comboBox, WHISPER_CPP_MODEL_NAMES_ZH)
+        localize_combo(self.language_card.comboBox, LANGUAGE_NAMES_ZH)
+
         # 添加模型管理卡片
         self.manage_model_card = HyperlinkCard(
             "",  # 无链接
@@ -577,6 +636,7 @@ class WhisperCppSettingWidget(QWidget):
         self.setting_group.addSettingCard(self.model_card)
         self.setting_group.addSettingCard(self.language_card)
         self.setting_group.addSettingCard(self.manage_model_card)
+
 
         # 将设置组添加到容器布局
         self.containerLayout.addWidget(self.setting_group)

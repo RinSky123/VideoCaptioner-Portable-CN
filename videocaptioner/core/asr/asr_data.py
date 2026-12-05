@@ -1,3 +1,4 @@
+import difflib
 import json
 import math
 import os
@@ -9,7 +10,10 @@ from typing import List, Optional, Tuple
 from langdetect import LangDetectException, detect
 
 from ..entities import SubtitleLayoutEnum
+from ..utils.logger import setup_logger
 from ..utils.text_utils import is_mainly_cjk
+
+logger = setup_logger("asr_data")
 
 # 多语言分词模式(支持词级和字符级语言)
 _WORD_SPLIT_PATTERN = (
@@ -196,28 +200,40 @@ class ASRData:
             duration = seg.end_time - seg.start_time
 
             # 使用统一的多语言分词模式
-            words_list = list(re.finditer(_WORD_SPLIT_PATTERN, text))
+            matches = list(re.finditer(_WORD_SPLIT_PATTERN, text))
 
-            if not words_list:
+            if not matches:
                 continue
+
+            # 标点不能丢：把两个词之间的标点/空格并到前一个词上，
+            # 下游才能按「。」「！」这类句子边界断句。
+            tokens = []
+            for idx, match in enumerate(matches):
+                end = (
+                    matches[idx + 1].start()
+                    if idx + 1 < len(matches)
+                    else len(text)
+                )
+                token = text[match.start() : end].strip()
+                if token:
+                    tokens.append(token)
 
             # 计算总音素数
             total_phonemes = sum(
-                math.ceil(len(w.group()) / CHARS_PER_PHONEME) for w in words_list
+                math.ceil(len(token) / CHARS_PER_PHONEME) for token in tokens
             )
             time_per_phoneme = duration / max(total_phonemes, 1)
 
             # 为每个词分配时间戳
             current_time = seg.start_time
-            for word_match in words_list:
-                word = word_match.group()
-                word_phonemes = math.ceil(len(word) / CHARS_PER_PHONEME)
+            for token in tokens:
+                word_phonemes = math.ceil(len(token) / CHARS_PER_PHONEME)
                 word_duration = int(time_per_phoneme * word_phonemes)
 
                 word_end_time = min(current_time + word_duration, seg.end_time)
                 new_segments.append(
                     ASRDataSeg(
-                        text=word, start_time=current_time, end_time=word_end_time
+                        text=token, start_time=current_time, end_time=word_end_time
                     )
                 )
                 current_time = word_end_time
@@ -523,15 +539,23 @@ class ASRData:
         MIN_DURATION_MS = 300
         prev_end = None
 
-        for seg in self.segments:
-            # 1. 裁掉与上一条的重叠
-            if prev_end is not None and seg.start_time < prev_end:
-                # 若重叠过多导致几乎没有时长，宁可从上一句结束处开始
+        for index, seg in enumerate(self.segments):
+            # 1. 裁掉与上一条的重叠。
+            #    只有裁完还剩正时长才移动起点；以前不看终点直接推起点，
+            #    遇到 ASR 输出的一串零时长词（start == end）就会连锁：
+            #    每条都被推到上一条末尾再 +300ms，几百条累计后
+            #    2 分半的视频能拖出 20 秒的“幽灵字幕”。
+            if prev_end is not None and seg.start_time < prev_end < seg.end_time:
                 seg.start_time = prev_end
 
-            # 2. 保证有效时长
+            # 2. 保证有效时长：只补自己的终点，绝不移动后面字幕的起点。
             if seg.end_time <= seg.start_time:
-                seg.end_time = seg.start_time + MIN_DURATION_MS
+                proposed = seg.start_time + MIN_DURATION_MS
+                if index + 1 < len(self.segments):
+                    next_start = self.segments[index + 1].start_time
+                    if seg.start_time < next_start < proposed:
+                        proposed = next_start
+                seg.end_time = max(proposed, seg.start_time + 1)
 
             # 3. 按文本长度估算上限，去掉跨越静音的长尾巴
             if max_display_ms is not None:
@@ -541,6 +565,47 @@ class ASRData:
 
             prev_end = seg.end_time
 
+        return self
+
+    def clamp_to_duration(self, duration_ms: int) -> "ASRData":
+        """把字幕裁到媒体时长以内。
+
+        Whisper 偶尔会给片尾的静音/音乐分配超出实际时长的时间戳，
+        或者多个零时长词把末尾推后。烧录进视频时这些字幕根本不会出现，
+        但字幕文件会显示成“视频 2:29、字幕 2:48”。
+
+        Args:
+            duration_ms: 媒体实际时长（毫秒），<=0 时不处理
+
+        Returns:
+            Self for method chaining
+        """
+        if not self.segments or duration_ms <= 0:
+            return self
+
+        self.segments.sort(key=lambda s: s.start_time)
+        kept = []
+        dropped = 0
+        for seg in self.segments:
+            if seg.start_time >= duration_ms:
+                dropped += 1
+                continue
+            if seg.end_time > duration_ms:
+                seg.end_time = duration_ms
+            if seg.end_time <= seg.start_time:
+                seg.end_time = min(duration_ms, seg.start_time + 200)
+            if seg.end_time <= seg.start_time:
+                dropped += 1
+                continue
+            kept.append(seg)
+
+        if dropped:
+            logger.info(
+                "字幕时长裁边：视频 %.1fs，丢弃 %d 条片尾字幕",
+                duration_ms / 1000.0,
+                dropped,
+            )
+            self.segments = kept
         return self
 
     def optimize_timing(self, threshold_ms: int = 1000) -> "ASRData":
@@ -570,6 +635,77 @@ class ASRData:
                 current_seg.end_time = mid_time
                 next_seg.start_time = mid_time
 
+        return self
+
+    def fill_short_gaps(
+        self, max_gap_ms: int = 2000, keep_gap_ms: int = 40
+    ) -> "ASRData":
+        """把相邻字幕之间的短空白补上，避免字幕闪一下就消失。
+
+        词级时间戳本身是逐词的，不能补；只在句子级字幕上使用。
+        超过 ``max_gap_ms`` 的长停顿保留空白，避免一条字幕挂在整个静音段上。
+        """
+        if self.is_word_timestamp() or len(self.segments) < 2:
+            return self
+
+        self.segments.sort(key=lambda s: s.start_time)
+        for current, following in zip(self.segments, self.segments[1:]):
+            gap = following.start_time - current.end_time
+            if 0 < gap <= max_gap_ms:
+                new_end = following.start_time - max(0, keep_gap_ms)
+                if new_end > current.start_time:
+                    current.end_time = max(current.end_time, new_end)
+        return self
+
+    def drop_trailing_repeats(
+        self,
+        min_gap_ms: int = 2000,
+        min_count: int = 2,
+        similarity: float = 0.65,
+    ) -> "ASRData":
+        """去掉结尾静音里重复前文的幻觉字幕。
+
+        Whisper 在片尾没有对白时，偶尔会把前面几句再“说”一遍，
+        时间戳落在最后的静音里。判断条件：
+
+        1. 最后一段前面有一个 >= min_gap_ms 的停顿；
+        2. 停顿后的每一句都能在更早的字幕里找到高度相似的句子；
+        3. 至少 min_count 句，避免误删正常的重复台词（例如两声“No!”）。
+        """
+        if self.is_word_timestamp() or len(self.segments) < min_count + 1:
+            return self
+
+        self.segments.sort(key=lambda s: s.start_time)
+
+        # 找最后一个长停顿的位置
+        split_at = -1
+        for i in range(1, len(self.segments)):
+            gap = self.segments[i].start_time - self.segments[i - 1].end_time
+            if gap >= min_gap_ms:
+                split_at = i
+        if split_at < 0 or len(self.segments) - split_at < min_count:
+            return self
+
+        def norm(text: str) -> str:
+            return re.sub(r"[\W_]+", "", (text or "").lower())
+
+        earlier = [norm(seg.text) for seg in self.segments[:split_at]]
+        earlier = [t for t in earlier if t]
+        if not earlier:
+            return self
+
+        for seg in self.segments[split_at:]:
+            text = norm(seg.text)
+            if not text:
+                return self
+            if not any(
+                difflib.SequenceMatcher(None, text, old).ratio() >= similarity
+                for old in earlier
+            ):
+                return self
+
+        # 整段都是前面出现过的内容，删掉
+        self.segments = self.segments[:split_at]
         return self
 
     def __str__(self):

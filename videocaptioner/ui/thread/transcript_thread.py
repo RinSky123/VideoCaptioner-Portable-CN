@@ -6,8 +6,17 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from videocaptioner.core.asr import transcribe
 from videocaptioner.core.entities import TranscribeOutputFormatEnum, TranscribeTask
+from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
-from videocaptioner.core.utils.video_utils import video2audio
+from videocaptioner.core.utils.sentence_refine import normalize_sentences
+from videocaptioner.core.utils.silence_refine import (
+    refine_timestamps_with_silence,
+    snap_timestamps_to_speech,
+)
+from videocaptioner.core.utils.video_utils import (
+    get_media_duration_ms,
+    video2audio,
+)
 
 logger = setup_logger("transcript_thread")
 
@@ -20,6 +29,15 @@ class TranscriptThread(QThread):
     def __init__(self, task: TranscribeTask):
         super().__init__()
         self.task = task
+        self.cancel_token = CancelToken()
+
+    def stop(self):
+        """请求取消（不在 UI 线程里等待，也不调用 terminate）。
+
+        terminate() 会在工作线程持有 GIL 时强杀它，导致整个进程死锁，
+        所以这里只置位取消标记，具体任务会在自己的循环里退出。
+        """
+        self.cancel_token.cancel()
 
     def run(self):
         try:
@@ -34,6 +52,9 @@ class TranscriptThread(QThread):
 
             self._perform_transcription()
 
+        except CancelledError:
+            self.progress.emit(100, self.tr("已取消"))
+            logger.info("转录任务已取消")
         except Exception as e:
             logger.exception("转录过程中发生错误: %s", str(e))
             self.error.emit(str(e))
@@ -99,20 +120,76 @@ class TranscriptThread(QThread):
                 str(video_path),
                 output=temp_audio_path,
                 audio_track_index=audio_track_index,
+                cancel_token=self.cancel_token,
             )
             if not is_success:
                 logger.error("音频转换失败")
                 raise RuntimeError(self.tr("音频转换失败"))
 
+            self.cancel_token.check()
+            model = self.task.transcribe_config.transcribe_model
+            model_name = getattr(model, "value", str(model))
+            logger.info("开始语音转录，使用模型: %s", model_name)
+            # 进度区只显示状态，模型名放在设置页/管理面板里
             self.progress.emit(20, self.tr("语音转录中"))
-            logger.info("开始语音转录")
 
             # 进行转录
             asr_data = transcribe(
                 temp_audio_path,
                 self.task.transcribe_config,
                 callback=self.progress_callback,
+                cancel_token=self.cancel_token,
             )
+
+            # 单独转录时用真实停顿收紧边界；一键/批量流程留到
+            # SubtitleThread 里统一处理，避免重复分析。
+            if not self.task.need_next_task and not asr_data.is_word_timestamp():
+                self.progress.emit(85, self.tr("分析音频停顿…"))
+                try:
+                    asr_data = refine_timestamps_with_silence(
+                        asr_data,
+                        temp_audio_path,
+                        min_silence_ms=500,
+                        cancel_token=self.cancel_token,
+                        audio_track_index=getattr(
+                            self.task, "selected_audio_track_index", 0
+                        ),
+                    )
+                except CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning("音频停顿分析失败，继续使用原时间轴：%s", e)
+
+            # 单独转录也同样整理成一句一条：
+            # 补回被停顿拆开的半句，再按句末标点切开。
+            if not asr_data.is_word_timestamp():
+                line_limit = int(
+                    getattr(
+                        self.task.transcribe_config, "max_line_length", 25
+                    )
+                    or 25
+                )
+                asr_data = normalize_sentences(
+                    asr_data,
+                    max_word_count_cjk=line_limit,
+                    max_word_count_english=line_limit,
+                )
+            # 短句可能被文本启发式判为词级，仍应裁掉静音尾巴。
+            asr_data = snap_timestamps_to_speech(
+                asr_data,
+                temp_audio_path,
+                min_silence_ms=300,
+                cancel_token=self.cancel_token,
+                audio_track_index=getattr(
+                    self.task, "selected_audio_track_index", 0
+                ),
+                pad_ms=250,
+            )
+            asr_data.enforce_timing()
+            # 兜底：ASR 偶尔会把片尾时间戳算到媒体时长之外
+            duration_ms = get_media_duration_ms(str(video_path))
+            if duration_ms:
+                asr_data.clamp_to_duration(duration_ms)
 
             # 保存字幕文件（根据配置的输出格式）
             output_path = Path(self.task.output_path)

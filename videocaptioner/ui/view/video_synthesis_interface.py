@@ -37,6 +37,7 @@ from videocaptioner.core.entities import (
     SynthesisTask,
     VideoQualityEnum,
 )
+from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
@@ -44,8 +45,13 @@ from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.thread.video_synthesis_thread import VideoSynthesisThread
 
 
+logger = setup_logger("video_synthesis_interface")
+
+
 class VideoSynthesisInterface(QWidget):
     finished = pyqtSignal()
+    flow_progress = pyqtSignal(int, str)
+    flow_done = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -481,6 +487,16 @@ class VideoSynthesisInterface(QWidget):
             self.task = self.create_task()
 
         if self.task:
+            config = self.task.synthesis_config
+            logger.info(
+                "启动合成：need_video=%s, video=%r, subtitle=%r, output=%r",
+                bool(config and config.need_video),
+                self.task.video_path,
+                self.task.subtitle_path,
+                self.task.output_path,
+            )
+            self.status_label.setText(self.tr("准备合成…"))
+            self.flow_progress.emit(0, self.tr("准备合成…"))
             self.video_synthesis_thread = VideoSynthesisThread(self.task)
             self.video_synthesis_thread.finished.connect(
                 self.on_video_synthesis_finished
@@ -491,6 +507,8 @@ class VideoSynthesisInterface(QWidget):
             self.video_synthesis_thread.error.connect(self.on_video_synthesis_error)
             self.video_synthesis_thread.start()
         else:
+            logger.warning("没有合成任务，未启动视频合成")
+            self.status_label.setText(self.tr("没有合成任务"))
             self.synthesize_button.setEnabled(True)
 
     def process(self):
@@ -499,7 +517,38 @@ class VideoSynthesisInterface(QWidget):
     def on_video_synthesis_finished(self, task):
         self.synthesize_button.setEnabled(True)
         self.progress_bar.setValue(100)
+        need_video = bool(task.synthesis_config and task.synthesis_config.need_video)
+        if not need_video:
+            self.status_label.setText(self.tr("已跳过合成（开关关闭）"))
+            logger.info("合成完成但开关关闭，仅保留字幕")
+            self.flow_progress.emit(100, self.tr("已跳过合成"))
+            self.flow_done.emit(True)
+            InfoBar.info(
+                self.tr("已跳过合成"),
+                self.tr("合成视频开关关闭，仅生成字幕文件"),
+                duration=INFOBAR_DURATION_INFO,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return
+        output = Path(str(task.output_path or ""))
+        if not output.is_file() or output.stat().st_size <= 0:
+            logger.error("合成线程结束但输出文件不存在：%r", task.output_path)
+            self.status_label.setText(self.tr("合成失败：没有生成视频"))
+            self.progress_bar.error()
+            self.flow_done.emit(False)
+            InfoBar.error(
+                self.tr("合成失败"),
+                self.tr("没有生成视频文件，请查看日志。"),
+                duration=INFOBAR_DURATION_ERROR,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return
+        self.status_label.setText(self.tr("合成完成"))
         self.open_video_folder()
+        self.flow_progress.emit(100, self.tr("合成完成"))
+        self.flow_done.emit(True)
         InfoBar.success(
             self.tr("成功"),
             self.tr("视频合成已完成"),
@@ -511,10 +560,12 @@ class VideoSynthesisInterface(QWidget):
     def on_video_synthesis_progress(self, progress, message):
         self.progress_bar.setValue(progress)
         self.status_label.setText(message)
+        self.flow_progress.emit(progress, message)
 
     def on_video_synthesis_error(self, error):
         self.synthesize_button.setEnabled(True)
         self.progress_bar.error()
+        self.flow_done.emit(False)
         InfoBar.error(
             self.tr("错误"),
             str(error),
@@ -522,6 +573,14 @@ class VideoSynthesisInterface(QWidget):
             position=InfoBarPosition.TOP,
             parent=self,
         )
+
+    def stop(self):
+        """取消当前合成（用于底部总进度条的取消按钮）。"""
+        thread = getattr(self, "video_synthesis_thread", None)
+        if thread is not None:
+            stop = getattr(thread, "stop", None)
+            if callable(stop):
+                stop()
 
     def open_video_folder(self):
         if self.task and self.task.output_path:

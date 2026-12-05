@@ -102,23 +102,44 @@ class BingTranslator(BaseTranslator):
                 self._init_session()
 
     # ------------------------------------------------------------------ 翻译
-    def _request(self, texts: List[str], target_lang: str) -> List[str]:
+    def _auth_snapshot(self, increment: bool = False):
+        """在锁内取一份完整的认证快照，避免请求读到半刷新状态。"""
+        with self._auth_lock:
+            if increment:
+                self._request_count += 1
+            return (
+                self._ig,
+                self._iid,
+                self._key,
+                self._token,
+                self._request_count,
+            )
+
+    def _request(
+        self,
+        texts: List[str],
+        target_lang: str,
+        auth=None,
+    ) -> List[str]:
         """调用一次 ttranslatev3，返回等长的译文列表
 
         该接口每次只处理一个 text 字段（重复传 text 只认第一条），
         但会保留换行，所以用换行拼接多条，返回后再按行拆开。
         """
+        if auth is None:
+            auth = self._auth_snapshot(increment=True)
+        ig, iid, key, token, count = auth
         joined = "\n".join(texts)
         params = {
             "isVertical": "1",
-            "IG": self._ig,
-            "IID": f"{self._iid}.{self._request_count}",
+            "IG": ig,
+            "IID": f"{iid}.{count}",
         }
         data = {
             "fromLang": "auto-detect",
             "to": target_lang,
-            "token": self._token,
-            "key": self._key,
+            "token": token,
+            "key": key,
             "text": joined,
         }
 
@@ -172,9 +193,8 @@ class BingTranslator(BaseTranslator):
 
             for attempt in (1, 2):
                 try:
-                    with self._auth_lock:
-                        self._request_count += 1
-                    translated = self._request(texts, target_lang)
+                    auth = self._auth_snapshot(increment=True)
+                    translated = self._request(texts, target_lang, auth=auth)
                     if len(translated) != len(batch):
                         raise RuntimeError(
                             f"必应返回条数不匹配：期望 {len(batch)}，实际 {len(translated)}"

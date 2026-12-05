@@ -80,6 +80,10 @@ class SubtitlePipelineThread(QThread):
                 output_path=self.task.output_path,
                 subtitle_config=self.task.subtitle_config,
                 need_next_task=True,
+                selected_audio_track_index=transcribe_task.selected_audio_track_index,
+                source_word_timestamps=bool(
+                    getattr(transcribe_task.transcribe_config, "need_word_time_stamp", False)
+                ),
                 queued_at=self.task.queued_at,
                 started_at=self.task.started_at,
                 completed_at=self.task.completed_at,

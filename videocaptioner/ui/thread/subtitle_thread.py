@@ -23,7 +23,20 @@ from videocaptioner.core.optimize.optimize import SubtitleOptimizer
 from videocaptioner.core.split.split import SubtitleSplitter
 from videocaptioner.core.translate.factory import TranslatorFactory
 from videocaptioner.core.translate.types import TranslatorType
+from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.core.utils.sentence_refine import (
+    build_translation_spheres,
+    collapse_segments_by_translation,
+    normalize_sentences,
+    rebuild_from_spheres,
+)
+from videocaptioner.core.utils.silence_refine import (
+    refine_timestamps_with_silence,
+    snap_timestamps_to_speech,
+)
+from videocaptioner.core.utils.text_utils import count_words, is_mainly_cjk
+from videocaptioner.core.utils.video_utils import get_media_duration_ms
 
 SERVICE_TO_TYPE = {
     TranslatorServiceEnum.OPENAI: TranslatorType.OPENAI,
@@ -46,7 +59,12 @@ def create_translator_from_config(
         raise ValueError(f"不支持的翻译服务: {translator_service}")
 
     if translator_service == TranslatorServiceEnum.DEEPLX:
-        os.environ["DEEPLX_ENDPOINT"] = config.deeplx_endpoint or ""
+        endpoint = (config.deeplx_endpoint or "").strip()
+        if endpoint:
+            os.environ["DEEPLX_ENDPOINT"] = endpoint
+        else:
+            # 不能写成空字符串：os.getenv 会返回 ""，默认端点就失效了
+            os.environ.pop("DEEPLX_ENDPOINT", None)
 
     return TranslatorFactory.create_translator(
         translator_type=SERVICE_TO_TYPE[translator_service],
@@ -74,6 +92,8 @@ class SubtitleThread(QThread):
         self.finished_subtitle_length = 0
         self.custom_prompt_text = ""
         self.optimizer = None
+        self.translator = None
+        self.cancel_token = CancelToken()
 
     def set_custom_prompt_text(self, text: str):
         self.custom_prompt_text = text
@@ -119,9 +139,50 @@ class SubtitleThread(QThread):
             assert subtitle_config is not None, self.tr("字幕配置为空")
 
             asr_data = ASRData.from_subtitle_file(subtitle_path)
+            # 旧字幕文件也可能带着片尾静音里重复前文的幻觉
+            asr_data.drop_trailing_repeats()
+            self.cancel_token.check()
 
-            # 1. 分割成字词级时间戳（对于非断句字幕且开启分割选项）
-            if subtitle_config.need_split and not asr_data.is_word_timestamp():
+            # 用视频里的真实停顿修正时间轴。
+            # 有些长音频 ASR 会返回一条跨越多处静音的大片段，文本其实是
+            # 好几句；只按字数估算会横跨静音，字幕和声音对不上。
+            if self.task.video_path and not asr_data.is_word_timestamp():
+                # 修正前先按标点切成完整句子，避免一条长句被静音/字数
+                # 拆成跨句的碎片，导致文字和时间对不上。
+                asr_data = normalize_sentences(
+                    asr_data,
+                    max_word_count_cjk=subtitle_config.max_word_count_cjk,
+                    max_word_count_english=subtitle_config.max_word_count_english,
+                )
+                self.progress.emit(1, self.tr("分析音频停顿…"))
+                try:
+                    refined = refine_timestamps_with_silence(
+                        asr_data,
+                        self.task.video_path,
+                        min_silence_ms=subtitle_config.speaker_gap_ms,
+                        cancel_token=self.cancel_token,
+                        audio_track_index=getattr(
+                            self.task, "selected_audio_track_index", 0
+                        ),
+                    )
+                    if refined is not asr_data:
+                        asr_data = refined
+                        self.update_all.emit(asr_data.to_json())
+                except CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning("时间轴修正失败，继续使用原时间轴：%s", e)
+
+            # 是否要做断句：
+            # - 用户开了「字幕分割」→ 做（走大模型）
+            # - 字幕本身是词级时间戳 → 必须合并成句
+            # - 单条字幕明显超出字数上限 → 也要断开。
+            #   日文/韩文等没有空格的语言，ASR 经常返回十几秒的整段话，
+            #   不强制断句就会几句并成一条。
+            should_split = self._should_split(subtitle_config, asr_data)
+
+            # 1. 拆成词级时间戳（没有词级信息时按字符估算）
+            if should_split and not asr_data.is_word_timestamp():
                 asr_data.split_to_word_segments()
                 self.update_all.emit(asr_data.to_json())
 
@@ -130,8 +191,8 @@ class SubtitleThread(QThread):
                 self.progress.emit(2, self.tr("开始验证 LLM 配置..."))
                 subtitle_config = self._setup_llm_config()
 
-            # 2. 重新断句（对于字词级字幕）
-            if asr_data.is_word_timestamp():
+            # 2. 重新断句
+            if should_split and asr_data.is_word_timestamp():
                 update_stage("split")
                 self.progress.emit(5, self.tr("字幕断句..."))
                 logger.info("正在字幕断句...")
@@ -140,12 +201,30 @@ class SubtitleThread(QThread):
                     model=subtitle_config.llm_model,
                     max_word_count_cjk=subtitle_config.max_word_count_cjk,
                     max_word_count_english=subtitle_config.max_word_count_english,
-                    rules_only=subtitle_config.offline_mode,
+                    # 没开「字幕分割」时不调用大模型，只用本地规则断句
+                    rules_only=(
+                        subtitle_config.offline_mode
+                        or not subtitle_config.need_split
+                    ),
                     split_type=subtitle_config.split_type,
                     speaker_gap_ms=subtitle_config.speaker_gap_ms,
                 )
                 asr_data = splitter.split_subtitle(asr_data)
                 self.update_all.emit(asr_data.to_json())
+
+            # 最后再整理一次：把被停顿拆开的半句拼回去，
+            # 并把一条里塞了多句的情况按句末标点切开。
+            # 即使没开「字幕分割」，这一步也照做，保证一句一条。
+            if not asr_data.is_word_timestamp():
+                normalized = normalize_sentences(
+                    asr_data,
+                    max_word_count_cjk=subtitle_config.max_word_count_cjk,
+                    max_word_count_english=subtitle_config.max_word_count_english,
+                )
+                if normalized is not asr_data:
+                    asr_data = normalized
+                    self.update_all.emit(asr_data.to_json())
+            self.cancel_token.check()
 
             # 3. 优化字幕
             context_info = f'The subtitles below are from a file named "{task_file}". Use this context to improve accuracy if needed.\n'
@@ -166,10 +245,22 @@ class SubtitleThread(QThread):
                     custom_prompt=custom_prompt or "",
                     update_callback=self.callback,
                 )
+                self.optimizer = optimizer
                 asr_data = optimizer.optimize_subtitle(asr_data)
+                # 优化模型可能把几句又合在一起，这里再整理一次。
+                # 必须先按标点整理，再决定是否去掉末尾标点。
+                if not asr_data.is_word_timestamp():
+                    normalized = normalize_sentences(
+                        asr_data,
+                        max_word_count_cjk=subtitle_config.max_word_count_cjk,
+                        max_word_count_english=subtitle_config.max_word_count_english,
+                    )
+                    if normalized is not asr_data:
+                        asr_data = normalized
                 if subtitle_config.remove_punctuation:
                     asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
+            self.cancel_token.check()
 
             # 4. 翻译字幕
             if subtitle_config.need_translate:
@@ -177,6 +268,7 @@ class SubtitleThread(QThread):
                 self.progress.emit(0, self.tr("翻译字幕..."))
                 logger.info("正在翻译字幕...")
                 self.finished_subtitle_length = 0
+                self._spheres_rebuilt = False
 
                 if not subtitle_config.target_language:
                     raise Exception(self.tr("目标语言未配置"))
@@ -184,17 +276,71 @@ class SubtitleThread(QThread):
                 translator = create_translator_from_config(
                     subtitle_config, custom_prompt, self.callback
                 )
+                self.translator = translator
 
-                asr_data = translator.translate_subtitle(asr_data)
+                from videocaptioner.core.translate.llm_translator import (
+                    LLMTranslator,
+                )
+
+                translated = None
+                if getattr(translator, "is_reflect", False):
+                    translated = translator.translate_subtitle(asr_data)
+                elif type(translator) is LLMTranslator and not asr_data.is_word_timestamp():
+                    # 先把相邻碎片拼成语义球再翻译：整句一次送达，命中率高、
+                    # 少走整块重试；翻译完再按原碎片顺序对齐回去，时间轴不变。
+                    # '<|>' 只是内部标记，写回前会清掉
+                    spheres, spans = build_translation_spheres(asr_data)
+                    spheres_res = translator.translate_subtitle(spheres)
+                    texts = [s.translated_text or "" for s in spheres_res.segments]
+                    translated = rebuild_from_spheres(asr_data, spans, texts)
+                if translated is None:
+                    translated = translator.translate_subtitle(asr_data)
+                # 后半段的静音吸附/断句不变，照常执行
+                self._spheres_rebuilt = (
+                    len(translated.segments) == len(asr_data.segments)
+                    and any(s.translated_text for s in translated.segments)
+                )
+                asr_data = translated
 
                 # 移除末尾标点符号（可在字幕设置里关掉）
                 if subtitle_config.remove_punctuation:
                     asr_data.remove_punctuation()
+                # 语义球翻译：同一句译文被字数规则拆开的几段并回一条
+                if self._spheres_rebuilt:
+                    collapsed = collapse_segments_by_translation(
+                        asr_data, subtitle_config.max_word_count_cjk
+                    )
+                    if len(collapsed.segments) != len(asr_data.segments):
+                        asr_data = collapsed
                 self.update_all.emit(asr_data.to_json())
 
-            # 4.5 规范化时间轴：裁掉重叠、修正零时长、去除跨越静音的长尾，
-            #     保证每条字幕严格落在自己的语音区间内
+            self.cancel_token.check()
+
+            # 4.5 根据静音校正边界，再裁重叠、修正零时长。
+            # 一键 FasterWhisper 已经使用词级时间戳：严格信任词级边界，
+            # 不再用静音检测二次移动，避免背景音乐被误判后推前/拖后。
+            strict_word_timing = bool(
+                getattr(self.task, "source_word_timestamps", False)
+            )
+            if strict_word_timing:
+                logger.info("词级时间戳模式：跳过静音边界吸附，保留模型原始时间")
+            if self.task.video_path and not strict_word_timing:
+                asr_data = snap_timestamps_to_speech(
+                    asr_data,
+                    self.task.video_path,
+                    min_silence_ms=min(300, subtitle_config.speaker_gap_ms),
+                    cancel_token=self.cancel_token,
+                    audio_track_index=getattr(
+                        self.task, "selected_audio_track_index", 0
+                    ),
+                    pad_ms=250,
+                )
             asr_data.enforce_timing()
+            # 字幕不能比视频长：片尾静音/重复台词常把最后一句推到片外
+            if self.task.video_path:
+                duration_ms = get_media_duration_ms(self.task.video_path)
+                if duration_ms:
+                    asr_data.clamp_to_duration(duration_ms)
             self.update_all.emit(asr_data.to_json())
 
             # 5. 保存字幕（统一 SRT，文件名带语言标注）
@@ -210,6 +356,9 @@ class SubtitleThread(QThread):
             logger.info("优化完成")
             self.finished.emit(self.task.video_path, self.task.output_path)
 
+        except CancelledError:
+            logger.info("字幕任务已取消")
+            self.progress.emit(100, self.tr("已取消"))
         except Exception as e:
             logger.exception(f"字幕处理失败: {str(e)}")
             self.error.emit(str(e))
@@ -220,15 +369,19 @@ class SubtitleThread(QThread):
     def _save_labelled_subtitles(
         self, asr_data: ASRData, subtitle_config: SubtitleConfig
     ) -> list:
-        """按语言标注保存字幕，统一为 SRT。
+        """保存字幕，统一为 SRT。
 
-        视频所在目录里只会出现两份（没有翻译时一份），文件名直接标出语言：
+        命名规则（用户可见）：
 
-            【字幕】视频名-中文.srt
-            【字幕】视频名-英语.srt
+        1. 从视频开始的一键任务 / 批量全流程：
+           只输出一份，名字和视频完全一致，不加任何前后缀：
 
-        如果用户选了双语布局（原文在上/译文在上），视频合成需要一份中英混排的
-        字幕，这份会写到任务的工作目录，不额外打扰用户。
+               视频名.srt
+
+        2. 单独优化/翻译一个字幕文件：
+           - 没有翻译：``字幕名.srt``（只去掉内部标记）
+           - 有翻译：``字幕名-中文.srt``、``字幕名-英语.srt``
+             名字前面保持不变，只在后面加语言后缀。
 
         Returns:
             已保存的文件路径列表，第一个是视频合成要用的那份
@@ -243,28 +396,39 @@ class SubtitleThread(QThread):
             unique_path,
         )
 
-        # 用户可见目录：优先视频所在目录，其次字幕所在目录
         subtitle_path = Path(self.task.subtitle_path)
-        if self.task.video_path:
+        # 只有「从视频开始并继续后续流程」才算一键任务，输出与视频同名。
+        # 单独翻译字幕时，即使同目录找到了视频用来对齐静音，
+        # 也不能当成一键任务，否则会覆盖原字幕。
+        from_video = bool(getattr(self.task, "need_next_task", False))
+        if from_video:
             user_dir = Path(self.task.video_path).parent
             video_stem = Path(self.task.video_path).stem
         else:
             user_dir = subtitle_path.parent
             video_stem = subtitle_path.stem
-        # 单独处理字幕时，来源名里可能已经带了【原始字幕】之类的前缀，去掉避免叠加
+        # 内部工作文件可能带【原始字幕】之类的前缀，去掉避免叠加
         for tag in ("【原始字幕】", "【下载字幕】", "【字幕】"):
             video_stem = video_stem.replace(tag, "")
         video_stem = video_stem.strip() or "字幕"
         user_dir.mkdir(parents=True, exist_ok=True)
 
-        # 工作目录里的文件（双语合成用）不放进用户目录
-        work_dir = subtitle_path.parent if self.task.video_path else user_dir
-
         has_translation = any(
             (seg.translated_text or "").strip() for seg in asr_data.segments
         )
+        layout = subtitle_config.subtitle_layout or SubtitleLayoutEnum.ONLY_TRANSLATE
 
-        # 原文语言：先看用户在转录设置里是否明确指定，否则从文本自动检测
+        # ---- 1. 一键任务 / 批量全流程：只产出一份，名称与视频完全一致 ----
+        if from_video:
+            use_layout = layout
+            if layout == SubtitleLayoutEnum.ONLY_TRANSLATE and not has_translation:
+                use_layout = SubtitleLayoutEnum.ONLY_ORIGINAL
+            path = user_dir / f"{video_stem}.srt"
+            asr_data.to_srt(save_path=str(path), layout=use_layout)
+            logger.info("字幕保存到：%s", path)
+            return [path]
+
+        # ---- 2. 单独处理字幕文件 ----
         original_lang = ""
         specified = getattr(subtitle_config, "source_language", "") or ""
         if specified and specified.lower() != "auto":
@@ -275,7 +439,6 @@ class SubtitleThread(QThread):
         if not original_lang:
             original_lang = "原文"
 
-        # 译文语言：取目标语言
         translated_lang = ""
         target = getattr(subtitle_config, "target_language", None)
         if target is not None:
@@ -283,45 +446,73 @@ class SubtitleThread(QThread):
         if not translated_lang:
             translated_lang = "译文"
 
-        layout = subtitle_config.subtitle_layout or SubtitleLayoutEnum.ONLY_TRANSLATE
-
-        def _save_one(directory, name_lang: str, second_lang: str, save_layout):
-            name = build_subtitle_name(video_stem, name_lang, second_lang)
-            path = unique_path(directory, name, ".srt")
+        def _save_one(name_lang: str, second_lang: str, save_layout) -> Path:
+            # prefix="" → 直接是 "字幕名" 或 "字幕名-中文"
+            name = build_subtitle_name(
+                video_stem, name_lang, second_lang, prefix=""
+            )
+            path = user_dir / f"{name}.srt"
+            # 单独翻译绝不能覆盖用户拿来的原字幕；万一同名，另存一份
+            if has_translation and path.resolve() == subtitle_path.resolve():
+                path = unique_path(user_dir, name, ".srt")
             asr_data.to_srt(save_path=str(path), layout=save_layout)
             logger.info("字幕保存到：%s", path)
             return path
 
-        # 没有翻译：只产出原文一份
+        # 没有翻译：只输出一份原文，名称保持不变
         if not has_translation:
-            return [
-                _save_one(user_dir, original_lang, "", SubtitleLayoutEnum.ONLY_ORIGINAL)
-            ]
+            return [_save_one("", "", SubtitleLayoutEnum.ONLY_ORIGINAL)]
 
-        # 原文、译文各一份，文件名带语言后缀
-        original_path = _save_one(
-            user_dir, original_lang, "", SubtitleLayoutEnum.ONLY_ORIGINAL
+        # 单独翻译：严格按用户选的布局只输出一份，不再额外生成
+        # 原文文件、译文文件。选了「译文在上 / 原文在上」就只给一份双语。
+        if layout in (
+            SubtitleLayoutEnum.ORIGINAL_ON_TOP,
+            SubtitleLayoutEnum.TRANSLATE_ON_TOP,
+        ):
+            short_names = {
+                "zh": "中", "zh-tw": "繁中", "yue": "粤", "en": "英",
+                "ja": "日", "ko": "韩", "fr": "法", "de": "德",
+                "es": "西", "ru": "俄", "pt": "葡", "it": "意",
+                "th": "泰", "vi": "越",
+            }
+
+            def _short(name: str) -> str:
+                return short_names.get(language_key(name), (name or "译")[:2])
+
+            if language_key(translated_lang) == language_key(original_lang):
+                bilingual = "双语"
+            else:
+                bilingual = f"{_short(original_lang)}{_short(translated_lang)}双语"
+            return [_save_one(bilingual, "", layout)]
+
+        if layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
+            return [_save_one(original_lang, "", SubtitleLayoutEnum.ONLY_ORIGINAL)]
+
+        # 默认「仅译文」
+        return [_save_one(translated_lang, "", SubtitleLayoutEnum.ONLY_TRANSLATE)]
+
+    @staticmethod
+    def _should_split(subtitle_config: SubtitleConfig, asr_data: ASRData) -> bool:
+        """判断是否需要断句。
+
+        除了用户主动开启「字幕分割」外，下面两种情况也必须断：
+        - 数据本身是词级时间戳（不合并就没法看）；
+        - 某条字幕已经超过单条字数上限（日文/韩文 ASR 常见）。
+        """
+        if subtitle_config.need_split or asr_data.is_word_timestamp():
+            return True
+
+        texts = [seg.text for seg in asr_data.segments]
+        if not texts:
+            return False
+
+        sample = "".join(texts)
+        max_count = (
+            subtitle_config.max_word_count_cjk
+            if is_mainly_cjk(sample)
+            else subtitle_config.max_word_count_english
         )
-        translated_path = None
-        # 原文/译文是同一种语言（如中文转简体中文）时不重复生成
-        if language_key(translated_lang) != language_key(original_lang):
-            translated_path = _save_one(
-                user_dir, translated_lang, "", SubtitleLayoutEnum.ONLY_TRANSLATE
-            )
-
-        if layout == SubtitleLayoutEnum.ONLY_TRANSLATE:
-            primary = translated_path or original_path
-        elif layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
-            primary = original_path
-        else:
-            # 双语布局：额外生成一份混排字幕供视频合成使用
-            primary = _save_one(work_dir, original_lang, translated_lang, layout)
-
-        ordered = [primary]
-        for path in (original_path, translated_path):
-            if path is not None and path not in ordered:
-                ordered.append(path)
-        return ordered
+        return any(count_words(text) > max_count for text in texts)
 
     def need_llm(self, subtitle_config: SubtitleConfig, asr_data: ASRData):
         # 公益模型没有 API Key，字词级断句改用规则实现
@@ -330,7 +521,7 @@ class SubtitleThread(QThread):
 
         return (
             subtitle_config.need_optimize
-            or asr_data.is_word_timestamp()
+            or (subtitle_config.need_split and asr_data.is_word_timestamp())
             or (
                 subtitle_config.need_translate
                 and subtitle_config.translator_service
@@ -355,27 +546,20 @@ class SubtitleThread(QThread):
         self.update.emit(result_dict)
 
     def stop(self):
-        """停止所有处理"""
-        try:
-            # 先停止优化器
-            if hasattr(self, "optimizer") and self.optimizer:
+        """请求停止所有处理（不阻塞调用方）。
+
+        不再调用 QThread.terminate()：它会在线程持有 GIL 时强杀线程，
+        导致整个进程卡死——这正是批量任务点"取消"后界面死掉的原因。
+        """
+        self.cancel_token.cancel()
+        # 让正在跑的优化器 / 翻译器停止领取新批次
+        for attr in ("optimizer", "translator"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
                 try:
-                    self.optimizer.stop()  # type: ignore
+                    obj.stop()
                 except Exception as e:
-                    logger.error(f"停止优化器时出错：{str(e)}")
-
-            # 终止线程
-            self.terminate()
-            # 等待最多3秒
-            if not self.wait(3000):
-                logger.warning("线程未能在3秒内正常停止")
-
-            # 发送进度信号
-            self.progress.emit(100, self.tr("已终止"))
-
-        except Exception as e:
-            logger.error(f"停止线程时出错：{str(e)}")
-            self.progress.emit(100, self.tr("终止时发生错误"))
+                    logger.error(f"停止 {attr} 时出错：{str(e)}")
 
 
 class RetranslateThread(QThread):

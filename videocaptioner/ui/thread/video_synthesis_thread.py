@@ -6,8 +6,13 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from videocaptioner.core.asr.asr_data import ASRData
 from videocaptioner.core.entities import SynthesisTask
+from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
-from videocaptioner.core.utils.video_utils import add_subtitles, add_subtitles_with_style
+from videocaptioner.core.utils.video_utils import (
+    add_subtitles,
+    add_subtitles_with_style,
+    get_media_duration_ms,
+)
 
 logger = setup_logger("video_synthesis_thread")
 
@@ -20,21 +25,35 @@ class VideoSynthesisThread(QThread):
     def __init__(self, task: SynthesisTask):
         super().__init__()
         self.task = task
+        self.cancel_token = CancelToken()
         logger.debug(f"初始化 VideoSynthesisThread，任务: {self.task}")
+
+    def stop(self):
+        """请求取消合成（置位标记即可，ffmpeg 会很快被结束）。"""
+        self.cancel_token.cancel()
 
     def run(self):
         try:
             self.task.started_at = datetime.datetime.now()
             config = self.task.synthesis_config
+            if config is None:
+                raise ValueError(self.tr("合成配置为空"))
             logger.info(f"\n{config.print_config()}")
 
             video_file = self.task.video_path
             subtitle_file = self.task.subtitle_path
             output_path = self.task.output_path
+            logger.info(
+                "合成任务参数：need_video=%s, video=%r, subtitle=%r, output=%r",
+                config.need_video,
+                video_file,
+                subtitle_file,
+                output_path,
+            )
 
             if not config.need_video:
-                logger.info("不需要合成视频，跳过")
-                self.progress.emit(100, self.tr("合成完成"))
+                logger.warning("不需要合成视频，跳过")
+                self.progress.emit(100, self.tr("已跳过合成"))
                 self.finished.emit(self.task)
                 return
 
@@ -54,6 +73,10 @@ class VideoSynthesisThread(QThread):
 
             # 读取字幕数据
             asr_data = ASRData.from_subtitle_file(subtitle_file)
+            # 字幕可能带着超出视频长度的片尾时间，先裁到视频时长内
+            video_duration_ms = get_media_duration_ms(video_file)
+            if video_duration_ms:
+                asr_data.clamp_to_duration(video_duration_ms)
 
             if config.soft_subtitle:
                 # 软字幕：转为 SRT 后内嵌
@@ -77,6 +100,7 @@ class VideoSynthesisThread(QThread):
                         preset=preset,
                         soft_subtitle=True,
                         progress_callback=self.progress_callback,
+                        cancel_token=self.cancel_token,
                     )
                 finally:
                     Path(temp_srt_path).unlink(missing_ok=True)
@@ -94,12 +118,18 @@ class VideoSynthesisThread(QThread):
                     crf=crf,
                     preset=preset,
                     progress_callback=self.progress_callback,
+                    cancel_token=self.cancel_token,
                 )
 
+            if not Path(str(output_path)).is_file() or Path(str(output_path)).stat().st_size <= 0:
+                raise RuntimeError(self.tr("合成结束但没有生成视频文件"))
             self.progress.emit(100, self.tr("合成完成"))
             logger.info(f"视频合成完成，保存路径: {output_path}")
             self.finished.emit(self.task)
 
+        except CancelledError:
+            logger.info("视频合成已取消")
+            self.progress.emit(100, self.tr("已取消"))
         except Exception as e:
             logger.exception(f"视频合成失败: {e}")
             self.error.emit(str(e))

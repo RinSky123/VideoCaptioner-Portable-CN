@@ -4,17 +4,21 @@ import subprocess
 import time
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QColor, QShowEvent
+from PyQt5.QtCore import QEvent, Qt, QThread, pyqtSignal
+from PyQt5.QtGui import QColor, QCursor, QShowEvent
 from PyQt5.QtWidgets import (
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QHeaderView,
+    QStackedWidget,
     QTableWidgetItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
+    SegmentedWidget,
     ComboBox,
     ComboBoxSettingCard,
     HyperlinkButton,
@@ -25,6 +29,7 @@ from qfluentwidgets import (
     MessageBoxBase,
     ProgressBar,
     PushButton,
+    SettingCard,
     SettingCardGroup,
     SingleDirectionScrollArea,
     SubtitleLabel,
@@ -42,8 +47,12 @@ from videocaptioner.core.entities import (
 )
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.ui.common.config import cfg
+from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
-from videocaptioner.ui.components.SpinBoxSettingCard import DoubleSpinBoxSettingCard
+from videocaptioner.ui.components.SpinBoxSettingCard import (
+    DoubleSpinBoxSettingCard,
+    SpinBoxSettingCard,
+)
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.thread.file_download_thread import FileDownloadThread
 from videocaptioner.ui.thread.modelscope_download_thread import ModelscopeDownloadThread
@@ -203,7 +212,15 @@ def check_faster_whisper_exists() -> tuple[bool, list[str]]:
 
 
 def _find_7z_executable() -> str | None:
-    """查找可用的 7z 命令行程序，找不到返回 None。"""
+    """查找可用的 7z 命令行程序，找不到返回 None。
+
+    优先用程序自带的 7zr.exe（随包发布，约 600 KB），
+    这样用户电脑上没装 7-Zip 也能解压。
+    """
+    bundled = Path(BIN_PATH) / ("7zr.exe" if os.name == "nt" else "7zr")
+    if bundled.is_file():
+        return str(bundled)
+
     for name in ("7z", "7za", "7zr"):
         path = shutil.which(name)
         if path:
@@ -283,22 +300,14 @@ def _run_external_extractor(cmd: list[str], cancel_check) -> tuple[bool, str]:
 def extract_7z_archive(archive_path: str, extract_path: str, cancel_check=None) -> None:
     """解压 7z 压缩包。
 
-    优先用 Windows 自带的 tar.exe（libarchive，外部进程、速度快、不占 GIL），
-    其次退回内置 py7zr，最后才是 7z 命令行。三种方式都失败才抛错。
+    优先用随程序发布的 7zr.exe（不依赖用户装 7-Zip），
+    其次 Windows 自带的 tar.exe（libarchive），最后内置 py7zr。
+    三种方式都失败才抛错。
     """
     os.makedirs(extract_path, exist_ok=True)
     errors = []
 
-    if os.name == "nt" and shutil.which("tar.exe"):
-        ok, detail = _run_external_extractor(
-            ["tar.exe", "-xf", archive_path, "-C", extract_path], cancel_check
-        )
-        if ok:
-            return
-        if detail == "已取消":
-            raise RuntimeError("已取消")
-        errors.append(f"tar: {detail}")
-
+    # 1. 随包的 7zr.exe / 系统 7z：对 7z 格式支持最完整
     exe = _find_7z_executable()
     if exe:
         ok, detail = _run_external_extractor(
@@ -309,6 +318,17 @@ def extract_7z_archive(archive_path: str, extract_path: str, cancel_check=None) 
         if detail == "已取消":
             raise RuntimeError("已取消")
         errors.append(f"7z: {detail}")
+
+    # 2. Windows 自带 tar.exe（libarchive）
+    if os.name == "nt" and shutil.which("tar.exe"):
+        ok, detail = _run_external_extractor(
+            ["tar.exe", "-xf", archive_path, "-C", extract_path], cancel_check
+        )
+        if ok:
+            return
+        if detail == "已取消":
+            raise RuntimeError("已取消")
+        errors.append(f"tar: {detail}")
 
     try:
         import py7zr
@@ -474,8 +494,16 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         """设置UI"""
         layout = QVBoxLayout()
         self._setup_program_section(layout)
-        layout.addSpacing(20)
-        self._setup_model_section(layout)
+        layout.addSpacing(16)
+        # 模型表格按行数自适应高度，内容不多时整页撑满，不出滚动条
+        page = QWidget()
+        page.setStyleSheet("QWidget{background: transparent}")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        self._setup_model_section(page_layout)
+        page_layout.addSpacing(12)
+        page_layout.addStretch(1)
+        layout.addWidget(page)
         self._setup_progress_section(layout)
 
         self.viewLayout.addLayout(layout)
@@ -565,6 +593,22 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         self._populate_model_table()
         layout.addWidget(self.model_table)
 
+    def _on_component_busy(self, busy: bool):
+        FasterWhisperDownloadDialog.is_downloading = busy
+        self._set_all_download_buttons_enabled(not busy)
+        if busy:
+            self.progress_bar.show()
+            self.progress_label.show()
+            self._enter_lightweight_mode()
+        else:
+            self.progress_bar.hide()
+            self.progress_label.hide()
+            self._leave_lightweight_mode()
+
+    def _on_component_progress(self, value: int, message: str):
+        self.progress_bar.setValue(max(0, min(100, int(value))))
+        self.progress_label.setText(str(message)[:120])
+
     def _create_model_table(self):
         """创建模型表格"""
         table = TableWidget(self)
@@ -597,9 +641,13 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
 
         # 设置表格高度
         header_height = 20
-        max_visible_rows = 6
+        max_visible_rows = len(FASTER_WHISPER_MODELS)
         table_height = row_height * max_visible_rows + header_height + 15
-        table.setFixedHeight(table_height)
+        # 行数固定，不需要滚动条：整张表全部显示，避免右边多出一条竖条
+        table.verticalHeader().setVisible(False)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # type: ignore
+        table.setFixedHeight(table_height + 6)
 
         return table
 
@@ -927,7 +975,8 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         关键是 wait()：QThread 还在运行时对象就被销毁会让 Qt 直接 abort，
         表现出来就是"点关闭整个程序没了"。这里必须等线程真正退出。
         """
-        for name in ("program_download_thread", "model_download_thread", "unzip_thread"):
+        for name in ("program_download_thread", "model_download_thread",
+                     "unzip_thread"):
             thread = getattr(self, name, None)
             if thread is None:
                 continue
@@ -955,6 +1004,8 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
 
     def _download_model(self, row):
         """下载选中的模型"""
+        if row >= len(FASTER_WHISPER_MODELS):
+            return
         if FasterWhisperDownloadDialog.is_downloading:
             InfoBar.warning(
                 self.tr("下载进行中"),
@@ -1123,8 +1174,14 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
 class FasterWhisperSettingWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._inspect_enabled = False
+        self._inspect_hint = self.tr(
+            "请先完成转录，转录完成后才能使用精准检查字幕"
+        )
         self.setup_ui()
         self._connect_signals()
+        # 精准检查不再要求先转录，入口始终可用
+        self.set_inspect_enabled(True)
 
     def showEvent(self, a0: QShowEvent) -> None:
         super().showEvent(a0)
@@ -1140,13 +1197,44 @@ class FasterWhisperSettingWidget(QWidget):
 
         # 创建单向滚动区域和容器
         self.scrollArea = SingleDirectionScrollArea(orient=Qt.Vertical, parent=self)  # type: ignore
+        # 去掉深色界面里刺眼的白色滚动条
         self.scrollArea.setStyleSheet(
-            "QScrollArea{background: transparent; border: none}"
+            "QScrollArea{background: transparent; border: none;}"
+            "QScrollBar:vertical{background: transparent; width: 8px; margin: 0;}"
+            "QScrollBar::handle:vertical{background: rgba(128,128,128,0.35);"
+            "border-radius: 4px; min-height: 24px;}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height: 0;}"
+            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical"
+            "{background: transparent;}"
         )
 
         self.container = QWidget(self)
         self.container.setStyleSheet("QWidget{background: transparent}")
         self.containerLayout = QVBoxLayout(self.container)
+
+        # 「字幕基础设置」和下面的「Faster Whisper 设置」在同一个滚动容器里，
+        # 标题左边距、卡片间距完全一致。
+        self.basic_group = SettingCardGroup(self.tr("字幕基础设置"), self)
+        self.max_line_card = SpinBoxSettingCard(
+            cfg.max_line_length,
+            FIF.TILES,
+            self.tr("单行最大长度"),
+            self.tr("中日韩按字计算，其他语言按单词计算（默认 25）"),
+            minimum=5,
+            maximum=80,
+            parent=self.basic_group,
+        )
+        self.inspect_card = SettingCard(
+            FIF.EDIT,
+            self.tr("精准检查字幕"),
+            self.tr("逐句核对文本与时间轴，改完直接保存回字幕文件"),
+            self.basic_group,
+        )
+        self.inspect_button = PushButton(self.tr("打开检查"), self.inspect_card)
+        self.inspect_button.clicked.connect(signalBus.open_precision_inspector.emit)
+        self.inspect_card.hBoxLayout.addWidget(self.inspect_button)
+        self.basic_group.addSettingCard(self.max_line_card)
+        self.basic_group.addSettingCard(self.inspect_card)
 
         self.setting_group = SettingCardGroup(
             self.tr("Faster Whisper 设置"), self
@@ -1248,6 +1336,20 @@ class FasterWhisperSettingWidget(QWidget):
             self.vad_group,
         )
 
+        # 下拉框显示中文（只改显示文字，不改配置里保存的值）
+        from videocaptioner.ui.common.display_names import (
+            DEVICE_NAMES_ZH,
+            FASTER_WHISPER_MODEL_NAMES_ZH,
+            LANGUAGE_NAMES_ZH,
+            VAD_METHOD_NAMES_ZH,
+            localize_combo,
+        )
+
+        localize_combo(self.model_card.comboBox, FASTER_WHISPER_MODEL_NAMES_ZH)
+        localize_combo(self.language_card.comboBox, LANGUAGE_NAMES_ZH)
+        localize_combo(self.device_card.comboBox, DEVICE_NAMES_ZH)
+        localize_combo(self.vad_method_card.comboBox, VAD_METHOD_NAMES_ZH)
+
         # 其他设置组
         self.other_group = SettingCardGroup(self.tr("其他设置"), self)
 
@@ -1295,8 +1397,21 @@ class FasterWhisperSettingWidget(QWidget):
         self.other_group.addSettingCard(self.one_word_card)
         self.other_group.addSettingCard(self.prompt_card)
 
+
         # 将所有设置组添加到容器布局
+        self.containerLayout.addWidget(self.basic_group)
         self.containerLayout.addWidget(self.setting_group)
+
+        # 入口禁用时整张卡片变灰，并且鼠标悬停/停留都能看到提醒
+        self._inspect_opacity = QGraphicsOpacityEffect(self.inspect_card)
+        self.inspect_card.setGraphicsEffect(self._inspect_opacity)
+        self._inspect_hover_widgets = [
+            self.inspect_card,
+            self.inspect_button,
+            *self.inspect_card.findChildren(QWidget),
+        ]
+        for widget in self._inspect_hover_widgets:
+            widget.installEventFilter(self)
         self.containerLayout.addWidget(self.vad_group)
         self.containerLayout.addWidget(self.other_group)
         self.containerLayout.addStretch(1)
@@ -1319,6 +1434,34 @@ class FasterWhisperSettingWidget(QWidget):
         """连接信号"""
         self.manage_model_card.linkButton.clicked.connect(self._show_model_manager)
         self.vad_filter_card.checkedChanged.connect(self._on_vad_filter_changed)
+
+    def set_inspect_enabled(self, enabled: bool):
+        """转录完成后才允许打开精准检查；禁用时整张卡片变灰。"""
+        self._inspect_enabled = bool(enabled)
+        self.inspect_button.setEnabled(self._inspect_enabled)
+        if hasattr(self, "_inspect_opacity"):
+            self._inspect_opacity.setOpacity(1.0 if self._inspect_enabled else 0.45)
+        self.inspect_card.setCursor(
+            Qt.ArrowCursor if self._inspect_enabled else Qt.ForbiddenCursor
+        )
+        for widget in getattr(self, "_inspect_hover_widgets", []):
+            widget.setToolTip("" if self._inspect_enabled else self._inspect_hint)
+
+    def eventFilter(self, obj, event):
+        """入口禁用时，鼠标移到卡片任意位置都弹出提醒。"""
+        try:
+            inside = obj is self.inspect_card or self.inspect_card.isAncestorOf(obj)
+        except Exception:
+            inside = False
+        if inside and not self._inspect_enabled:
+            if event.type() == QEvent.ToolTip:
+                QToolTip.showText(event.globalPos(), self._inspect_hint, obj)
+                return True
+            if event.type() == QEvent.Enter:
+                QToolTip.showText(QCursor.pos(), self._inspect_hint, obj)
+            elif event.type() == QEvent.Leave:
+                QToolTip.hideText()
+        return super().eventFilter(obj, event)
 
     def _on_vad_filter_changed(self, checked: bool):
         """VAD过滤开关状态改变时的处理"""

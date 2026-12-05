@@ -5,12 +5,18 @@
 - https://translate.googleapis.com/...      → 现在返回 429
 
 改用 Chrome 词典扩展所用的 `clients5.google.com/translate_a/t` 接口，
-它返回简洁的 JSON，单次可用换行分隔多段文本。该站点在部分网络环境下
-需要代理才能访问，失败时退回旧的页面抓取方式。
+它返回简洁的 JSON，单次可用换行分隔多段文本。
+
+注意：谷歌的域名在部分网络环境（尤其是国内直连）下是直接连不上的，
+表现为连接超时而不是接口报错。这种情况下会自动切换到必应翻译，
+用户在界面上选「谷歌」仍然能得到译文。
 """
 
 import html
+import os
 import re
+import socket
+import time
 from typing import Callable, List, Optional
 
 import requests
@@ -56,6 +62,54 @@ class GoogleTranslator(BaseTranslator):
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": _UA_CHROME})
+        # 谷歌整体不可达时（国内直连常见），后续批次直接走必应，
+        # 不再每批都等一次连接超时。
+        self._google_unavailable = False
+        self._probe_done = False
+        self._bing = None
+
+    @staticmethod
+    def _google_reachable(timeout: float = 2.5) -> bool:
+        """快速判断谷歌是否连得上。
+
+        不能直接用 requests 试：谷歌域名在国内会被解析出多个 IP，
+        connect timeout 是按每个 IP 计的，一次请求可能要等 40 秒。
+        这里自己限制总时长，最多等 2.5 秒。
+        """
+        # 用户配了代理就交给 requests 判断，别误伤能访问的情况
+        if any(
+            os.environ.get(k)
+            for k in (
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            )
+        ):
+            return True
+
+        try:
+            infos = socket.getaddrinfo(
+                "clients5.google.com", 443, type=socket.SOCK_STREAM
+            )
+        except OSError:
+            return False
+
+        deadline = time.monotonic() + timeout
+        for family, socktype, proto, _, addr in infos:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with socket.socket(family, socktype, proto) as sock:
+                    sock.settimeout(remaining)
+                    sock.connect(addr)
+                    return True
+            except OSError:
+                continue
+        return False
 
     # ------------------------------------------------------------------ 翻译
     def _request_clients5(self, texts: List[str], target_lang: str) -> List[str]:
@@ -104,6 +158,33 @@ class GoogleTranslator(BaseTranslator):
             raise RuntimeError("无法从谷歌返回页面提取译文")
         return html.unescape(match[0])
 
+    def _fallback_to_bing(
+        self, batch: List[SubtitleProcessData]
+    ) -> None:
+        """谷歌不可达时，用必应补上这批译文。"""
+        pending = [
+            d for d in batch if not (d.translated_text or "").strip()
+        ]
+        if not pending:
+            return
+
+        try:
+            if self._bing is None:
+                from videocaptioner.core.translate.bing_translator import (
+                    BingTranslator,
+                )
+
+                self._bing = BingTranslator(
+                    thread_num=1,
+                    batch_num=len(pending),
+                    target_language=self.target_language,
+                    update_callback=self.update_callback,
+                )
+                logger.warning("谷歌翻译不可达，已自动切换到必应翻译")
+            self._bing._translate_chunk(pending)
+        except Exception as e:
+            logger.error(f"必应回退也失败：{e}")
+
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
@@ -111,11 +192,26 @@ class GoogleTranslator(BaseTranslator):
         target_lang = get_language_code(self.target_language, "google")
 
         pending = [d for d in subtitle_chunk if d.original_text.strip()]
+        if not pending:
+            return subtitle_chunk
+
+        # 第一次翻译前先探测一次，避免每个批次都等几十秒的连接超时
+        if not self._probe_done:
+            self._probe_done = True
+            if not self._google_reachable():
+                self._google_unavailable = True
+                logger.warning("谷歌翻译不可达，本次任务改用必应翻译")
 
         for start in range(0, len(pending), _MAX_BATCH):
             batch = pending[start : start + _MAX_BATCH]
             texts = [html.unescape(d.original_text[:2000]) for d in batch]
 
+            # 已经确认谷歌不可达：直接走必应，不再浪费超时时间
+            if self._google_unavailable:
+                self._fallback_to_bing(batch)
+                continue
+
+            connection_failed = False
             try:
                 translated = self._request_clients5(texts, target_lang)
                 if len(translated) == len(batch):
@@ -126,8 +222,17 @@ class GoogleTranslator(BaseTranslator):
                     f"Google clients5 returned {len(translated)} results "
                     f"for {len(batch)} inputs, falling back"
                 )
+            except (requests.ConnectionError, requests.Timeout) as e:
+                # 整个谷歌域都连不上（国内直连就是这个表现）
+                logger.warning(f"Google unreachable, switching to Bing: {e}")
+                self._google_unavailable = True
+                connection_failed = True
             except Exception as e:
                 logger.warning(f"Google clients5 failed, trying legacy: {e}")
+
+            if connection_failed:
+                self._fallback_to_bing(batch)
+                continue
 
             # 回退：逐条走旧接口
             for data, text in zip(batch, texts):
@@ -135,6 +240,10 @@ class GoogleTranslator(BaseTranslator):
                     data.translated_text = self._request_legacy(text, target_lang)
                 except Exception as e:
                     logger.error(f"Google translation failed {data.index}: {e}")
+
+            # 旧接口也失败（或只成功了一部分）→ 用必应补齐
+            if not all((d.translated_text or "").strip() for d in batch):
+                self._fallback_to_bing(batch)
 
         return subtitle_chunk
 

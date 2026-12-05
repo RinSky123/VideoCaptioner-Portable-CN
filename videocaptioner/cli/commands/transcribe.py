@@ -106,7 +106,7 @@ def run(args: Namespace, config: dict) -> int:
         faster_whisper_device=get(config, "transcribe.faster_whisper.device", "auto"),
         faster_whisper_vad_filter=get(config, "transcribe.faster_whisper.vad_filter", True),
         faster_whisper_vad_method=vad_enum,
-        faster_whisper_vad_threshold=get(config, "transcribe.faster_whisper.vad_threshold", 0.5),
+        faster_whisper_vad_threshold=get(config, "transcribe.faster_whisper.vad_threshold", 0.15),
         faster_whisper_ff_mdx_kim2=get(config, "transcribe.faster_whisper.voice_extraction", False),
         faster_whisper_one_word=True,
         faster_whisper_prompt=get(config, "transcribe.faster_whisper.prompt", ""),

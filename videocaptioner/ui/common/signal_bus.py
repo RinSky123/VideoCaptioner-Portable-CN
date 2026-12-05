@@ -22,6 +22,10 @@ class SignalBus(QObject):
     use_subtitle_style_changed = pyqtSignal(bool)
     # 渲染模式变更信号
     subtitle_render_mode_changed = pyqtSignal(str)
+    # 打开「精准检查字幕」
+    open_precision_inspector = pyqtSignal()
+    # 精准检查入口是否可用（转录完成后才可用）
+    precision_inspector_available = pyqtSignal(bool)
 
     # 新增视频控制相关信号
     video_play = pyqtSignal()  # 播放信号

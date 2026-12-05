@@ -754,6 +754,39 @@ class SubtitleStyleInterface(QWidget):
 
         self.updatePreview()
 
+    def _applyRoundedBgToConfig(self) -> None:
+        """把当前圆角背景控件值同步到 cfg。
+
+        加载样式时只 setValue 到控件，不会触发保存逻辑；如果不同步，
+        预览显示的是样式文件里的值，实际合成却读 cfg 里的旧值，
+        就会出现"预览和成片样式不一致"。
+        """
+        cfg.set(cfg.rounded_bg_font_name, self.roundedFontCard.comboBox.currentText())
+        cfg.set(cfg.rounded_bg_font_size, self.roundedFontSizeCard.spinBox.value())
+        cfg.set(
+            cfg.rounded_bg_corner_radius, self.roundedCornerRadiusCard.spinBox.value()
+        )
+        cfg.set(cfg.rounded_bg_padding_h, self.roundedPaddingHCard.spinBox.value())
+        cfg.set(cfg.rounded_bg_padding_v, self.roundedPaddingVCard.spinBox.value())
+        cfg.set(
+            cfg.rounded_bg_margin_bottom, self.roundedMarginBottomCard.spinBox.value()
+        )
+        cfg.set(
+            cfg.rounded_bg_line_spacing, self.roundedLineSpacingCard.spinBox.value()
+        )
+        cfg.set(
+            cfg.rounded_bg_letter_spacing, self.roundedLetterSpacingCard.spinBox.value()
+        )
+        cfg.set(
+            cfg.rounded_bg_text_color,
+            self.roundedTextColorCard.colorPicker.color.name(),
+        )
+        bg_color = self.roundedBgColorCard.colorPicker.color
+        cfg.set(
+            cfg.rounded_bg_color,
+            f"#{bg_color.red():02x}{bg_color.green():02x}{bg_color.blue():02x}{bg_color.alpha():02x}",
+        )
+
     def _updateVisibleGroups(self):
         """根据渲染模式显示/隐藏设置组"""
         mode_text = self.renderModeCard.comboBox.currentText()
@@ -1019,6 +1052,8 @@ class SubtitleStyleInterface(QWidget):
         mode = self._getCurrentRenderMode()
         if mode == SubtitleRenderModeEnum.ROUNDED_BG:
             self._loadRoundedBgStyle(style_path)
+            # 把样式文件里的值同步到 cfg，保证合成时用的是同一套样式
+            self._applyRoundedBgToConfig()
         else:
             self._loadAssStyle(style_path)
 

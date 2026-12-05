@@ -37,8 +37,7 @@ from videocaptioner.core.constant import (
 from videocaptioner.core.subtitle.subtitle_extractor import (
     SUPPORTED_CONTAINERS,
     SubtitleTrack,
-    extract_all_text_tracks,
-    extract_track,
+    extract_tracks,
     list_subtitle_tracks,
 )
 from videocaptioner.core.utils.logger import setup_logger
@@ -77,23 +76,13 @@ class _ExtractThread(QThread):
         self.tracks = tracks
 
     def run(self):
-        saved = []
-        skipped = []
         try:
-            for track in self.tracks:
-                self.progress.emit(f"正在处理：{track.display_name()}")
-                try:
-                    saved.append(
-                        extract_track(
-                            self.video_path, track, progress=self.progress.emit
-                        )
-                    )
-                except Exception as e:
-                    logger.warning("提取失败 %s: %s", track.display_name(), e)
-                    skipped.append(f"{track.display_name()}：{e}")
+            saved, skipped = extract_tracks(
+                self.video_path, self.tracks, progress=self.progress.emit
+            )
         except Exception as e:
             logger.exception("提取过程异常")
-            skipped.append(str(e))
+            saved, skipped = [], [str(e)]
         self.done.emit(saved, skipped)
 
 
@@ -166,7 +155,7 @@ class SubtitleExtractInterface(QWidget):
         header.setSectionResizeMode(1, QHeaderView.Fixed)
         header.setSectionResizeMode(2, QHeaderView.Fixed)
         header.setSectionResizeMode(3, QHeaderView.Fixed)
-        self.table.setColumnWidth(1, 130)
+        self.table.setColumnWidth(1, 180)
         self.table.setColumnWidth(2, 150)
         self.table.setColumnWidth(3, 150)
         layout.addWidget(self.table, 1)
@@ -234,6 +223,8 @@ class SubtitleExtractInterface(QWidget):
         if not self.video_path:
             return
 
+        # 换视频/重新读取时先丢掉旧轨道，探测失败也不能让旧轨道继续可导出
+        self.tracks = []
         self.table.setRowCount(0)
         self.extract_selected_btn.setEnabled(False)
         self.extract_all_btn.setEnabled(False)
@@ -245,15 +236,19 @@ class SubtitleExtractInterface(QWidget):
         self.probe_thread.start()
 
     def _on_tracks_loaded(self, tracks: list, error: str):
-        self._set_busy(False)
-        self.refresh_btn.setEnabled(True)
-
         if error:
+            self._set_busy(False)
+            self.refresh_btn.setEnabled(True)
             self._show_error(self.tr("读取失败"), error)
             return
 
+        # 必须先更新 self.tracks，再结束忙碌状态。
+        # 否则 _set_busy(False) 会按旧的空列表把「提取选中」禁掉，
+        # 用户刚导入视频时就必须点一次刷新才能导出。
         self.tracks = tracks
         self._populate_table()
+        self._set_busy(False)
+        self.refresh_btn.setEnabled(True)
 
         if not tracks:
             InfoBar.info(
@@ -285,7 +280,7 @@ class SubtitleExtractInterface(QWidget):
             name_item.setToolTip(track.title or track.codec)
             self.table.setItem(row, 0, name_item)
 
-            lang_item = QTableWidgetItem(track.language_label)
+            lang_item = QTableWidgetItem(track.language_display)
             lang_item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, 1, lang_item)
 
@@ -386,10 +381,9 @@ class SubtitleExtractInterface(QWidget):
 
         if self.video_path:
             self.refresh_btn.setEnabled(True)
-            self.extract_all_btn.setEnabled(
-                any(not t.is_image_based for t in self.tracks)
-            )
-            self.extract_selected_btn.setEnabled(bool(self.tracks))
+            extractable = any(not t.is_image_based for t in self.tracks)
+            self.extract_all_btn.setEnabled(extractable)
+            self.extract_selected_btn.setEnabled(extractable)
 
     def _show_error(self, title: str, content: str):
         InfoBar.error(title, content, duration=INFOBAR_DURATION_ERROR, parent=self)

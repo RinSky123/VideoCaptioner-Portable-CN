@@ -29,13 +29,16 @@ class DeepLXTranslator(BaseTranslator):
         )
         self.timeout = timeout
         self.session = requests.Session()
-        self.endpoint = os.getenv("DEEPLX_ENDPOINT", "https://api.deeplx.org/translate")
+        self.endpoint = (
+            os.getenv("DEEPLX_ENDPOINT") or ""
+        ).strip() or "https://api.deeplx.org/translate"
 
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
-        """翻译字幕块"""
+        """翻译字幕块；DeepLX 不可达时自动回退到必应，避免整段空白。"""
         target_lang = get_language_code(self.target_language, "deeplx")
+        failed = []
 
         for data in subtitle_chunk:
             try:
@@ -49,9 +52,32 @@ class DeepLXTranslator(BaseTranslator):
                     timeout=self.timeout,
                 )
                 response.raise_for_status()
-                data.translated_text = response.json()["data"]
+                text = (response.json() or {}).get("data") or ""
+                if not text.strip():
+                    raise ValueError("empty DeepLX result")
+                data.translated_text = text
             except Exception as e:
                 logger.error(f"DeepLXTranslation failed {data.index}: {str(e)}")
+                failed.append(data)
+
+        if failed:
+            try:
+                from videocaptioner.core.translate.bing_translator import (
+                    BingTranslator,
+                )
+
+                logger.warning(
+                    "DeepLX 不可达，本次任务改用必应翻译"
+                )
+                fallback = BingTranslator(
+                    thread_num=1,
+                    batch_num=max(1, len(failed)),
+                    target_language=self.target_language,
+                    update_callback=None,
+                )
+                fallback._translate_chunk(failed)
+            except Exception as e:
+                logger.error(f"DeepLX fallback failed: {str(e)}")
 
         return subtitle_chunk
 

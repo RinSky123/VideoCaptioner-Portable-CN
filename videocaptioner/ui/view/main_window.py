@@ -3,7 +3,7 @@ import os
 import shutil
 
 import psutil
-from PyQt5.QtCore import QSize, Qt, QThread, QUrl
+from PyQt5.QtCore import QSettings, QSize, Qt, QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices, QIcon
 from PyQt5.QtWidgets import QApplication
 from qfluentwidgets import FluentIcon as FIF
@@ -14,15 +14,21 @@ from qfluentwidgets import (
     MessageBox,
     NavigationItemPosition,
     SplashScreen,
+    Theme,
+    ToolButton,
 )
+from qfluentwidgets.common.icon import FluentIconBase, getIconColor
 
-from videocaptioner.config import ASSETS_PATH, GITHUB_REPO_URL
+from videocaptioner.config import ASSETS_PATH, GITHUB_REPO_URL, SETTINGS_PATH
 from videocaptioner.core.constant import INFOBAR_DURATION_FOREVER
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.common.config import cfg
-from videocaptioner.ui.components.DonateDialog import DonateDialog
-from videocaptioner.ui.thread.version_checker_thread import VersionChecker
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
+from videocaptioner.ui.view.compress_hub_interface import CompressHubInterface
+from videocaptioner.ui.view.project_downgrade_interface import (
+    ProjectDowngradeInterface,
+)
+from videocaptioner.ui.view.transcode_interface import TranscodeInterface
 from videocaptioner.ui.view.home_interface import HomeInterface
 from videocaptioner.ui.view.llm_logs_interface import LLMLogsInterface
 from videocaptioner.ui.view.setting_interface import SettingInterface
@@ -40,6 +46,14 @@ PORTABLE_REPO_URL = "https://github.com/RinSky123/VideoCaptioner-Portable-CN"
 UPSTREAM_REPO_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
 
 
+class TranscodeIcon(FluentIconBase):
+    """「转码」导航图标：MKV → MP4，颜色跟随主题。"""
+
+    def path(self, theme=Theme.AUTO):
+        color = getIconColor(theme)
+        return str(ASSETS_PATH / f"transcode_{color}.png")
+
+
 class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
@@ -51,20 +65,27 @@ class MainWindow(FluentWindow):
         self.subtitleStyleInterface = SubtitleStyleInterface(self)
         self.batchProcessInterface = BatchProcessInterface(self)
         self.subtitleExtractInterface = SubtitleExtractInterface(self)
+        self.transcodeInterface = TranscodeInterface(self)
+        self.compressInterface = CompressHubInterface(self)
+        self.projectDowngradeInterface = ProjectDowngradeInterface(self)
         self.llmLogsInterface = LLMLogsInterface(self)
+        # 精准检查字幕页：按需创建，不进左侧导航
+        self.inspectorPage = None
 
-        # 初始化版本检查器
-        self.versionChecker = VersionChecker()
-        self.versionChecker.newVersionAvailable.connect(self.onNewVersion)
-        self.versionChecker.announcementAvailable.connect(self.onAnnouncement)
-
-        self.versionThread = QThread()
-        self.versionChecker.moveToThread(self.versionThread)
-        self.versionThread.started.connect(self.versionChecker.perform_check)
-        self.versionThread.start()
+        # 不再启动上游的版本检查/公告。
+        # 这是非官方便携版，公告服务器属于原项目；而且它会在
+        # 每次升级后的第一次启动弹一个模态窗，容易让人以为主界面卡死。
+        # 本版的更新入口在「设置 → 关于 → 增量更新」。
+        # self.versionChecker = VersionChecker()
+        # ...
 
         # 初始化导航界面
         self.initNavigation()
+        # 子页面创建完后再套用一次启动时的大小/最大化状态，
+        # 此时启动画面还盖着，用户不会看到窗口跳动。
+        if getattr(self, "_startup_geometry", None) is not None:
+            self.restoreGeometry(self._startup_geometry)
+            QApplication.processEvents()
         self.splashScreen.finish()
 
         # 检查系统依赖
@@ -82,6 +103,11 @@ class MainWindow(FluentWindow):
             self.subtitleExtractInterface, FIF.COPY, self.tr("字幕提取")
         )
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
+        self.addSubInterface(self.transcodeInterface, TranscodeIcon(), self.tr("转码"))
+        self.addSubInterface(self.compressInterface, FIF.ZIP_FOLDER, self.tr("压制"))
+        self.addSubInterface(
+            self.projectDowngradeInterface, FIF.DOCUMENT, self.tr("工程降级")
+        )
         self.addSubInterface(self.llmLogsInterface, FIF.HISTORY, self.tr("请求日志"))
 
         self.navigationInterface.addSeparator()
@@ -105,16 +131,71 @@ class MainWindow(FluentWindow):
         self.switchTo(self.homeInterface)
 
     def switchTo(self, interface):
+        current = self.stackedWidget.currentWidget()
+        # 从左侧导航直接离开检查页时也要询问保存，不能绕过「返回」按钮
+        if (
+            self.inspectorPage is not None
+            and current is self.inspectorPage
+            and interface is not self.inspectorPage
+        ):
+            try:
+                if not self.inspectorPage.confirm_leave():
+                    self.stackedWidget.setCurrentWidget(
+                        current, popOut=False
+                    )
+                    return
+            except Exception:
+                logger.exception("检查页离开确认失败")
         if interface.windowTitle():
             self.setWindowTitle(interface.windowTitle())
         else:
             self.setWindowTitle(self.tr("卡卡字幕助手 -- VideoCaptioner"))
         self.stackedWidget.setCurrentWidget(interface, popOut=False)
 
+    def open_inspector_page(self, subtitle_path: str, video_path: str = None):
+        """直接切换到「精准检查字幕」页面（不是弹窗）。"""
+        from videocaptioner.ui.components.SubtitleInspectorDialog import (
+            SubtitleInspectorPage,
+        )
+
+        if self.inspectorPage is not None:
+            try:
+                self.inspectorPage.cleanup()
+                self.stackedWidget.removeWidget(self.inspectorPage)
+                self.inspectorPage.deleteLater()
+            except Exception:
+                logger.exception("清理上一个精准检查页失败")
+            self.inspectorPage = None
+
+        page = SubtitleInspectorPage(subtitle_path, video_path, self)
+        page.backRequested.connect(self._leave_inspector)
+        self.inspectorPage = page
+        self.stackedWidget.addWidget(page)
+        self.switchTo(page)
+
+    def _leave_inspector(self):
+        """从精准检查页返回语音转录页。"""
+        self.switchTo(self.homeInterface)
+        self.homeInterface.stackedWidget.setCurrentWidget(
+            self.homeInterface.transcription_interface
+        )
+        self.homeInterface.pivot.setCurrentItem("TranscriptionInterface")
+
     def initWindow(self):
         """初始化窗口"""
-        self.resize(1050, 800)
+        # 记住用户上次调整的窗口大小 / 位置 / 最大化状态。
+        # 必须在 show() 之前恢复，否则启动画面结束后窗口会突然跳一下。
+        self._window_settings = QSettings(
+            str(SETTINGS_PATH.parent / "window.ini"), QSettings.IniFormat
+        )
         self.setMinimumWidth(700)
+        restored = False
+        saved_geometry = self._window_settings.value("window/geometry")
+        if saved_geometry is not None:
+            restored = self.restoreGeometry(saved_geometry)
+        if not restored:
+            self.resize(1050, 800)
+
         self.setWindowIcon(QIcon(str(LOGO_PATH)))
         self.setWindowTitle(self.tr("卡卡字幕助手 -- VideoCaptioner"))
 
@@ -125,13 +206,24 @@ class MainWindow(FluentWindow):
         self.splashScreen.setIconSize(QSize(106, 106))
         self.splashScreen.raise_()
 
-        # 设置窗口位置, 居中
-        desktop = QApplication.desktop().availableGeometry()
-        w, h = desktop.width(), desktop.height()
-        self.move(w // 2 - self.width() // 2, h // 2 - self.height() // 2)
+        # 第一次启动时居中；之后沿用用户上次的位置
+        if not restored:
+            desktop = QApplication.desktop().availableGeometry()
+            w, h = desktop.width(), desktop.height()
+            self.move(w // 2 - self.width() // 2, h // 2 - self.height() // 2)
 
         self.show()
         QApplication.processEvents()
+        # 界面全部创建完可能改变最小尺寸；记住恢复后的最终 geometry，
+        # 在关闭启动画面之前再套用一次，避免 logo 消失后窗口突然变大。
+        self._startup_geometry = self.saveGeometry()
+
+    def _save_window_geometry(self):
+        try:
+            self._window_settings.setValue("window/geometry", self.saveGeometry())
+            self._window_settings.sync()
+        except Exception:
+            logger.exception("保存窗口大小失败")
 
     def onGithubDialog(self):
         """打开 GitHub 信息。
@@ -156,9 +248,31 @@ class MainWindow(FluentWindow):
         w.yesButton.setText(self.tr("打开本版仓库"))
         w.cancelButton.setText(self.tr("打开原项目"))
 
+        # MessageBox 默认没有右上角关闭按钮，点 X 只能通过两个链接之一。
+        # 这里补一个纯关闭按钮：不打开任何链接，直接退出弹窗。
+        closed_by_x = {"value": False}
+        close_btn = ToolButton(FIF.CLOSE, w.widget)
+        close_btn.setFixedSize(32, 32)
+        close_btn.setToolTip(self.tr("关闭"))
+        close_btn.raise_()
+        close_btn.show()
+
+        def _place_close():
+            # 弹窗 show 之后尺寸才是最终值，这里再贴到右上角
+            close_btn.move(w.widget.width() - 40, 8)
+            close_btn.raise_()
+
+        QTimer.singleShot(0, _place_close)
+
+        def _close_by_x():
+            closed_by_x["value"] = True
+            w.reject()
+
+        close_btn.clicked.connect(_close_by_x)
+
         if w.exec():
             QDesktopServices.openUrl(QUrl(PORTABLE_REPO_URL))
-        else:
+        elif not closed_by_x["value"]:
             QDesktopServices.openUrl(QUrl(UPSTREAM_REPO_URL))
 
     def onNewVersion(self, version, update_required, update_info, download_url):
@@ -226,11 +340,29 @@ class MainWindow(FluentWindow):
             self.splashScreen.resize(self.size())
 
     def closeEvent(self, event):
-        # 关闭所有子界面
-        # self.homeInterface.close()
-        # self.batchProcessInterface.close()
-        # self.subtitleStyleInterface.close()
-        # self.settingInterface.close()
+        self._save_window_geometry()
+        # 通知批量任务线程退出，避免线程还在跑时进程被销毁
+        try:
+            self.batchProcessInterface.batch_thread.shutdown()
+        except Exception:
+            logger.exception("关闭批量任务线程失败")
+        try:
+            self.transcodeInterface.shutdown()
+        except Exception:
+            logger.exception("关闭转码线程失败")
+        try:
+            self.compressInterface.shutdown()
+        except Exception:
+            logger.exception("关闭压制线程失败")
+        try:
+            self.projectDowngradeInterface.shutdown()
+        except Exception:
+            logger.exception("关闭工程降级线程失败")
+        try:
+            if self.inspectorPage is not None:
+                self.inspectorPage.cleanup()
+        except Exception:
+            logger.exception("关闭精准检查页失败")
         super().closeEvent(event)
 
         # 强制退出应用程序

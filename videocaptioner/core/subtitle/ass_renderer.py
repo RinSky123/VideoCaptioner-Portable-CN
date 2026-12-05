@@ -11,6 +11,7 @@ from PIL import Image
 
 from videocaptioner.config import CACHE_PATH, FONTS_PATH, RESOURCE_PATH
 from videocaptioner.core.entities import SubtitleLayoutEnum
+from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
 
 from .ass_utils import auto_wrap_ass_file
@@ -31,6 +32,14 @@ PlayResY: {video_height}
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 {dialogue}
 """
+
+# 未使用预设样式时的普通字幕：白字 + 细黑边，没有背景框。
+# 以 720P 为基准写死，再按视频高度统一缩放（与预设样式同一套缩放逻辑）。
+# BorderStyle=1 且 BackColour 全透明，libass 只描边、不画底框。
+PLAIN_STYLE_720 = """[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Noto Sans SC,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1
+Style: Secondary,Noto Sans SC,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1"""
 
 
 def _check_cuda_available() -> bool:
@@ -251,6 +260,7 @@ def render_ass_video(
     preset: str = "medium",
     progress_callback: Optional[Callable] = None,
     reference_height: int = 720,
+    cancel_token: Optional[CancelToken] = None,
 ) -> None:
     """
     渲染 ASS 样式字幕到视频（硬字幕）
@@ -265,6 +275,7 @@ def render_ass_video(
         preset: FFmpeg 编码预设
         progress_callback: 进度回调 (progress: str, message: str) -> None
         reference_height: 参考高度（固定720P）
+        cancel_token: 取消标记，用户取消任务时尽快结束 ffmpeg
     """
     # 检查字幕数据是否为空
     if not asr_data or not asr_data.segments:
@@ -272,6 +283,12 @@ def render_ass_video(
 
     # 获取视频分辨率
     width, height = _get_video_resolution(video_path)
+
+    # 没有传入预设样式时，使用普通字幕（无背景框）。
+    # 之前把空样式交给 to_ass() 的兜底样式，字号固定 40 不随分辨率缩放，
+    # 1080P 视频上会显得非常小。
+    if not style_str:
+        style_str = PLAIN_STYLE_720
 
     # 根据视频高度自动缩放样式
     scale_factor = height / reference_height
@@ -360,6 +377,9 @@ def render_ass_video(
             current_time = 0
 
             while True:
+                if cancel_token is not None and cancel_token.cancelled:
+                    process.kill()
+                    raise CancelledError("任务已取消")
                 output_line = process.stderr.readline()
                 if not output_line or (process.poll() is not None):
                     break
@@ -404,6 +424,11 @@ def render_ass_video(
 
             logger.debug("ASS subtitle rendering complete")
 
+        except CancelledError:
+            if process and process.poll() is None:
+                process.kill()
+            logger.info("ASS 字幕合成已取消")
+            raise
         except subprocess.SubprocessError as e:
             logger.error("FFmpeg process error")
             logger.error(f"Error: {str(e)}")

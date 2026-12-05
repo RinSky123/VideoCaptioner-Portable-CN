@@ -66,7 +66,14 @@ def is_space_separated_language(text: str) -> bool:
     """
     if not text:
         return False
-    return bool(re.match(_SPACE_SEPARATED_LANGUAGES, text.strip()))
+    # 先去掉首尾的标点/引号，再判断文字部分。
+    # 否则 "месте."、"الإعجاب." 这种带句号的词会被误判为"不需要空格"，
+    # 后续拼接时就会把两个词粘在一起。
+    stripped = text.strip()
+    stripped = re.sub(r"^[^\w]+|[^\w]+$", "", stripped, flags=re.UNICODE)
+    if not stripped:
+        return False
+    return bool(re.match(_SPACE_SEPARATED_LANGUAGES, stripped))
 
 
 def count_words(text: str) -> int:

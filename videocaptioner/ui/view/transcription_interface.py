@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PyQt5.QtCore import QStandardPaths, Qt, pyqtSignal
+from PyQt5.QtCore import QStandardPaths, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -54,6 +54,7 @@ from videocaptioner.ui.components.AudioTrackSelectionDialog import (
 )
 from videocaptioner.ui.components.transcription_setting_card import TranscriptionSettingCard
 from videocaptioner.ui.components.TranscriptionSettingDialog import TranscriptionSettingDialog
+from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
 from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.thread.transcript_thread import TranscriptThread
 from videocaptioner.ui.thread.video_info_thread import VideoInfoThread
@@ -268,11 +269,16 @@ class VideoInfoCard(CardWidget):
         self.open_folder_button.clicked.connect(self.on_open_folder_clicked)
 
     def on_start_button_clicked(self):
-        """开始转录按钮点击事件"""
+        """开始转录按钮点击事件（用户手动操作，只转录，不跑后续流程）"""
+        # 只有任务创建页发起的一键流程才允许 need_next_task=True。
+        # 用户在本页手动点开始，就只做转录这一步。
+        if self.task is not None:
+            self.task.need_next_task = False
         self.progress_ring.setValue(0)
         self.progress_ring.show()
         self.start_button.setDisabled(True)
-        self.start_transcription()
+        if not self.start_transcription():
+            self.reset_ui()
 
     def on_open_folder_clicked(self):
         """打开文件夹按钮点击事件"""
@@ -292,16 +298,34 @@ class VideoInfoCard(CardWidget):
                 parent=self,
             )
 
-    def start_transcription(self, need_create_task=True):
-        """开始转录过程"""
+    def start_transcription(self, need_create_task=True) -> bool:
+        """开始转录过程。"""
+        # 新的一轮转录开始：精准检查入口先关掉，转录完成后才重新可用
+        signalBus.precision_inspector_available.emit(False)
         self.transcription_interface.is_processing = True  # type: ignore
         self.start_button.setEnabled(False)
 
         if need_create_task:
-            self.task = TaskFactory.create_transcribe_task(self.video_info.file_path)
+            # 重新读取当前设置：用户可能刚在模型菜单里换了转录模型、
+            # 在设置里改了 VAD 阈值/语言。保留一键流程标记和音轨选择。
+            old_need_next = bool(getattr(self.task, "need_next_task", False))
+            old_task_id = getattr(self.task, "task_id", None)
+            old_audio_index = int(
+                getattr(self.task, "selected_audio_track_index", 0) or 0
+            )
+            self.task = TaskFactory.create_transcribe_task(
+                self.video_info.file_path,
+                need_next_task=old_need_next,
+                task_id=old_task_id,
+            )
+            self.task.selected_audio_track_index = old_audio_index
 
         if not self.task:
-            return
+            return False
+
+        # 让转录页也能拿到这次任务，精准检查才能直接打开刚转录好的字幕
+        if self.transcription_interface is not None:
+            self.transcription_interface.task = self.task
 
         # 将选中的音轨索引作为临时属性传递给 task
         self.task.selected_audio_track_index = self.selected_audio_track_index  # type: ignore
@@ -311,18 +335,24 @@ class VideoInfoCard(CardWidget):
         self.transcript_thread.progress.connect(self.on_transcript_progress)
         self.transcript_thread.error.connect(self.on_transcript_error)
         self.transcript_thread.start()
+        return True
 
     def on_transcript_progress(self, value, message):
         """更新转录进度"""
         self.start_button.setText(message)
         self.progress_ring.setValue(value)
+        if self.transcription_interface is not None:
+            self.transcription_interface.flow_progress.emit(value, message)
 
     def on_transcript_error(self, error):
         """处理转录错误"""
+        signalBus.precision_inspector_available.emit(False)
         self.transcription_interface.is_processing = False  # type: ignore
         self.start_button.setEnabled(True)
         self.start_button.setText(self.tr("重新转录"))
         self.progress_ring.hide()
+        if self.transcription_interface is not None:
+            self.transcription_interface.flow_error.emit(str(error))
         InfoBar.error(
             self.tr("转录失败"),
             self.tr(error),
@@ -350,14 +380,19 @@ class VideoInfoCard(CardWidget):
         self.reset_ui()
 
     def stop(self):
+        # 不用 terminate()：强杀持有 GIL 的工作线程会让整个进程死锁
         if hasattr(self, "transcript_thread"):
-            self.transcript_thread.terminate()
+            stop = getattr(self.transcript_thread, "stop", None)
+            if callable(stop):
+                stop()
 
 
 class TranscriptionInterface(QWidget):
     """转录界面类,用于显示视频信息和转录进度"""
 
     finished = pyqtSignal(str, str)
+    flow_progress = pyqtSignal(int, str)
+    flow_error = pyqtSignal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -366,6 +401,8 @@ class TranscriptionInterface(QWidget):
         self.task: Optional[TranscribeTask] = None
         self.is_processing: bool = False
         self._audio_track_prompted_for: Optional[str] = None
+        self._inspector_dialog = None
+        self._transcript_done = False
 
         self._init_ui()
         self._setup_signals()
@@ -455,11 +492,138 @@ class TranscriptionInterface(QWidget):
         signalBus.transcription_model_changed.connect(
             self.on_transcription_model_changed
         )
+        signalBus.open_precision_inspector.connect(self.show_precision_inspector)
+        signalBus.precision_inspector_available.connect(self._on_inspector_available)
 
     def _show_output_settings(self):
         """显示转录设置对话框"""
         dialog = TranscriptionSettingDialog(self.window())
         dialog.exec_()
+
+    def _on_inspector_available(self, enabled: bool) -> None:
+        self._transcript_done = bool(enabled)
+
+    @staticmethod
+    def _task_matches_video(task, video_path) -> bool:
+        """任务是否属于当前视频。拿不到路径时按匹配处理，兼容旧数据。"""
+        if task is None:
+            return False
+        if not video_path:
+            return True
+        source = getattr(task, "file_path", None)
+        if not source:
+            return True
+        try:
+            return Path(str(source)).resolve() == Path(str(video_path)).resolve()
+        except OSError:
+            return str(source) == str(video_path)
+
+    def _subtitle_candidates(self, task, video_path):
+        """按优先级列出可预览的字幕文件。
+
+        最重要的是：不要拿 work-dir 里的【原始字幕】（逐词时间戳）来预览，
+        优先用当前任务刚产出的字幕，其次用视频同目录的 .srt。
+        上一个任务的翻译结果绝不能排到当前任务前面。
+        """
+        candidates = []
+        if self._task_matches_video(task, video_path):
+            output_path = getattr(task, "output_path", None)
+            if output_path:
+                candidates.append(Path(str(output_path)))
+
+        home = getattr(self.window(), "homeInterface", None)
+        if home is not None:
+            for iface_name, attr in (
+                ("subtitle_optimization_interface", "output_path"),
+                ("video_synthesis_interface", "subtitle_path"),
+            ):
+                iface = getattr(home, iface_name, None)
+                other_task = getattr(iface, "task", None)
+                # 有当前任务时，别的界面的旧任务一律不看
+                if task is not None and other_task is not task:
+                    continue
+                if not self._task_matches_video(other_task, video_path):
+                    continue
+                value = getattr(other_task, attr, None)
+                if value:
+                    candidates.append(Path(str(value)))
+
+        if video_path:
+            video = Path(video_path)
+            stem = video.stem
+            candidates.append(video.parent / f"{stem}.srt")
+            try:
+                candidates.extend(
+                    sorted(
+                        video.parent.glob(f"{stem}-*.srt"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                )
+            except OSError:
+                pass
+
+        result = []
+        seen = set()
+        for path in candidates:
+            try:
+                key = str(path.resolve())
+            except OSError:
+                key = str(path)
+            if key not in seen:
+                seen.add(key)
+                result.append(path)
+        return result
+
+    @staticmethod
+    def _first_existing_subtitle(candidates) -> Optional[str]:
+        for path in candidates:
+            try:
+                if path.is_file():
+                    return str(path)
+            except OSError:
+                continue
+        return None
+
+    def show_precision_inspector(self) -> None:
+        """进入「精准检查字幕」页面。
+
+        优先使用当前任务刚转录出的字幕和原视频；没有就手动选一个字幕文件。
+        """
+        video_path = None
+        info = self.video_info_card.video_info
+        if info is not None and Path(info.file_path).is_file():
+            video_path = info.file_path
+
+        # 手动转录时任务挂在 VideoInfoCard 上，一键流程时挂在 TranscriptionInterface 上。
+        # 只认属于当前视频的任务，绝不回退到上一个已翻译的任务。
+        task = None
+        for candidate in (self.task, getattr(self.video_info_card, "task", None)):
+            if self._task_matches_video(candidate, video_path):
+                task = candidate
+                break
+        if task is not None and not video_path:
+            source = getattr(task, "file_path", None)
+            if source and Path(str(source)).is_file():
+                video_path = str(source)
+
+        # 优先用处理后的成片字幕，而不是 work-dir 里那份逐词【原始字幕】。
+        subtitle_path = self._first_existing_subtitle(
+            self._subtitle_candidates(task, video_path)
+        )
+
+        window = self.window()
+        if hasattr(window, "open_inspector_page"):
+            window.open_inspector_page(subtitle_path, video_path)
+            return
+
+        # 兜底：不在主窗口里时，直接以页面形式显示
+        from videocaptioner.ui.components.SubtitleInspectorDialog import (
+            SubtitleInspectorPage,
+        )
+
+        page = SubtitleInspectorPage(subtitle_path, video_path)
+        page.show()
 
     def _set_value(self) -> None:
         """设置转录模型"""
@@ -479,6 +643,8 @@ class TranscriptionInterface(QWidget):
     def _on_transcript_finished(self, task: TranscribeTask):
         """转录完成处理"""
         self.is_processing = False
+        self._transcript_done = True
+        signalBus.precision_inspector_available.emit(True)
         if task.need_next_task:
             self.finished.emit(task.output_path, task.file_path)
 
@@ -507,6 +673,19 @@ class TranscriptionInterface(QWidget):
 
     def update_info(self, file_path):
         """设置UI"""
+        # 换了新文件，之前的转录结果和任务都不再对应，入口先禁用。
+        # 否则精准检查还会拿上一个任务的译文（尤其是翻译过的旧任务）。
+        self._transcript_done = False
+        signalBus.precision_inspector_available.emit(False)
+        if self.task is not None and not self._task_matches_video(
+            self.task, file_path
+        ):
+            self.task = None
+        card_task = getattr(self.video_info_card, "task", None)
+        if card_task is not None and not self._task_matches_video(
+            card_task, file_path
+        ):
+            self.video_info_card.task = None
         self.video_info_thread = VideoInfoThread(file_path)
         self.video_info_thread.finished.connect(self._on_video_info_loaded)
         self.video_info_thread.error.connect(self._on_video_info_error)
@@ -551,6 +730,7 @@ class TranscriptionInterface(QWidget):
     def set_task(self, task: TranscribeTask) -> None:
         """设置任务并更新UI"""
         self.task = task
+        self.is_processing = False
         self.video_info_card.set_task(self.task)
         self.video_info_card.selected_audio_track_index = (
             task.selected_audio_track_index
