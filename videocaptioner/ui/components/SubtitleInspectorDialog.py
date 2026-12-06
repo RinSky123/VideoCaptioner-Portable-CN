@@ -4344,6 +4344,11 @@ class SubtitleInspectorPage(QWidget):
             )
             slider.sliderMoved.connect(self._on_scrub_moved)
             slider.sliderReleased.connect(self._on_scrub_ended)
+            # qfluentwidgets 的滑条点滑槽时只发 clicked，不发 sliderPressed，
+            # 光靠按下/拖动/松开三个信号会漏掉“点一下就跳”的情况：
+            # 播放器被 seek 了，界面播放头却还停在原处，再点播放又跳回去。
+            # 这里把点击也当成一次完整的拖动。
+            slider.clicked.connect(self._on_progress_clicked)
             self.video.playBar.reverseToggled.connect(
                 self._on_reverse_toggled
             )
@@ -5091,6 +5096,16 @@ class SubtitleInspectorPage(QWidget):
         player = self.video.vlc_player
         if not paused and not self._play_state:
             target = int(getattr(self.waveform, "_position_ms", 0))
+            # 点/拖播放条后界面位置可能还没同步到波形上，恢复播放前
+            # 先采纳滑条显示的位置，否则会从播放条跳转前的老位置继续。
+            try:
+                slider = self.video.playBar.progressSlider
+                if slider.maximum() > 0:
+                    slider_value = int(slider.value())
+                    if abs(slider_value - target) > 100:
+                        target = slider_value
+            except Exception:
+                pass
             try:
                 player.setPosition(target)
             except Exception:
@@ -5245,6 +5260,15 @@ class SubtitleInspectorPage(QWidget):
             self._seek_scrub_frame(self._scrub_target_ms)
             self._last_scrub_seek_ms = self._scrub_target_ms
         return
+
+    def _on_progress_clicked(self, position_ms: int):
+        """播放条点击跳转：当成一次完整的拖动，界面和播放器一起到位。"""
+        if self.video is None or self._scrubbing:
+            return
+        position_ms = max(0, int(position_ms))
+        self._on_scrub_started(position_ms)
+        self._on_scrub_moved(position_ms)
+        self._on_scrub_ended()
 
     def _on_scrub_ended(self):
         if self.video is None:
