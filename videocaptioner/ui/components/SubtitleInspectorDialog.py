@@ -4349,6 +4349,13 @@ class SubtitleInspectorPage(QWidget):
             # 播放器被 seek 了，界面播放头却还停在原处，再点播放又跳回去。
             # 这里把点击也当成一次完整的拖动。
             slider.clicked.connect(self._on_progress_clicked)
+            # qfluentwidgets 只在按住圆点时发 sliderPressed/sliderReleased，
+            # 直接在滑槽上拖动没有这两个信号。用事件过滤器保证松手一定能结束。
+            try:
+                slider.installEventFilter(self)
+                getattr(slider, "handle", None) and slider.handle.installEventFilter(self)
+            except Exception:
+                pass
             self.video.playBar.reverseToggled.connect(
                 self._on_reverse_toggled
             )
@@ -5225,8 +5232,12 @@ class SubtitleInspectorPage(QWidget):
             self._set_vlc_paused(True)
 
     def _on_scrub_moved(self, position_ms: int):
-        if self.video is None or not self._scrubbing:
+        if self.video is None:
             return
+        if not self._scrubbing:
+            # 在滑槽上直接拖动时没有 sliderPressed，这里补一次开始，
+            # 让界面播放头、波形和播放器一起跟手。
+            self._on_scrub_started(int(position_ms))
         self._scrub_target_ms = max(0, int(position_ms))
         self._last_scrub_move = time.monotonic()
         self._vlc_position_ms = self._scrub_target_ms
@@ -5274,6 +5285,9 @@ class SubtitleInspectorPage(QWidget):
         if self.video is None:
             self._scrub_timer.stop()
             self._scrubbing = False
+            return
+        if not self._scrubbing:
+            # 已经结束过（例如松手事件和信号各来一次），不要重复 seek
             return
         self._scrub_timer.stop()
         self._scrub_audio_timer.stop()
@@ -5795,6 +5809,18 @@ class SubtitleInspectorPage(QWidget):
 
     # --------------------------------------------------------------- 编辑操作
     def eventFilter(self, obj, event):
+        # 播放条松手（无论按的是圆点还是滑槽）都要结束拖动，
+        # 否则播放位置一直停在拖动开始时，点播放又回到老位置。
+        if event.type() == QEvent.MouseButtonRelease:
+            try:
+                bar = getattr(getattr(self, "video", None), "playBar", None)
+                slider = getattr(bar, "progressSlider", None)
+                handle = getattr(slider, "handle", None)
+                if slider is not None and (obj is slider or obj is handle):
+                    if self._scrubbing:
+                        self._on_scrub_ended()
+            except Exception:
+                pass
         if not hasattr(self, "table"):
             # 页面还在 _build_ui 里，表格等控件尚未创建
             return super().eventFilter(obj, event)
