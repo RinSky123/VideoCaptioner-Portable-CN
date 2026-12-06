@@ -202,7 +202,7 @@ def fill_gaps(
     )
 
     if callback:
-        callback(96, "补齐漏识别片段…")
+        callback(96, "开始补漏")
 
     def _accept(
         raw: List[ASRDataSeg], window_start: int, window_end: int
@@ -319,5 +319,5 @@ def fill_gaps(
 
     logger.info("补漏：找回 %d 条字幕，总计 %d 条", len(recovered), len(result))
     if callback:
-        callback(98, "补齐漏识别片段…")
+        callback(98, "开始补漏")
     return ASRData(result)
