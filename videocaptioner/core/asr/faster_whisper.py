@@ -17,6 +17,7 @@ from ..utils.logger import setup_logger
 from ..utils.subprocess_helper import StreamReader
 from .asr_data import ASRData, ASRDataSeg
 from .base import BaseASR
+from .gap_fill import fill_gaps
 from .status import ASRStatus
 
 logger = setup_logger("faster_whisper")
@@ -56,6 +57,7 @@ class FasterWhisperASR(BaseASR):
         max_comma_cent: int = 50,
         prompt: Optional[str] = None,
         max_gap_ms: int = 500,
+        auto_fill: bool = True,
         cancel_token: Optional[CancelToken] = None,
     ):
         super().__init__(audio_input, use_cache)
@@ -89,6 +91,9 @@ class FasterWhisperASR(BaseASR):
         # 说话的停顿达到这个时长就当断句（毫秒）。faster-whisper 官方默认
         # 是 3 秒，会把中间停顿 1~2 秒的几句话并成一条字幕。
         self.max_gap_ms = int(max_gap_ms or 500)
+        # 漏段补齐：长音频里模型会把带音乐/密集对话的区间整段跳过，
+        # 这里对空白区间单独重转一次再合回时间轴。
+        self.auto_fill = bool(auto_fill)
         self.cancel_token = cancel_token
 
         self.process = None
@@ -330,8 +335,8 @@ class FasterWhisperASR(BaseASR):
                                 last_progress = mapped_progress
                                 callback(mapped_progress, f"{mapped_progress}%")
                         if "Subtitles are written to" in line:
+                            # 补漏还要接着跑，等补完再报完成，进度条不会回跳
                             is_finish = True
-                            callback(*ASRStatus.COMPLETED.callback_tuple())
                         if "error" in line or "Error" in line:
                             error_msg += line
                             logger.error(line)
@@ -349,9 +354,62 @@ class FasterWhisperASR(BaseASR):
 
             logger.debug("Faster Whisper ASR completed")
 
-            callback(*ASRStatus.COMPLETED.callback_tuple())
+            text = output_path.read_text(encoding="utf-8")
 
-            return output_path.read_text(encoding="utf-8")
+            # 长音频里模型会把带音乐、混响或密集对话的区间整段跳过，
+            # 表现为字幕中间大段空白。把这些空白区间单独重转一次再合回。
+            if self.auto_fill and not self.need_word_time_stamp:
+                try:
+                    base = ASRData(self._make_segments(text))
+                    filled = fill_gaps(
+                        base,
+                        str(wav_path),
+                        self._transcribe_clip,
+                        cancel_token=self.cancel_token,
+                        callback=callback,
+                    )
+                    if len(filled.segments) > len(base.segments):
+                        text = filled.to_srt()
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("漏段补齐失败，沿用原始识别结果：%s", exc)
+
+            callback(*ASRStatus.COMPLETED.callback_tuple())
+            return text
+
+    def _transcribe_clip(self, clip_path: str, out_dir: str) -> List[ASRDataSeg]:
+        """补漏专用：用同样的模型和语言重转一小段音频。"""
+        cmd = [str(self.faster_whisper_program), "-m", str(self.model_path)]
+        if self.model_dir:
+            cmd.extend(["--model_dir", str(self.model_dir)])
+        cmd.extend([clip_path, "-d", self.device, "--output_format", "srt", "-o", out_dir])
+        if self.language:
+            cmd.extend(["-l", self.language])
+        # 补漏片段短、且本身就在空档里，不再让它再做 VAD/断句过滤
+        cmd.extend(["--vad_filter", "false", "--beep_off"])
+        if self.device == "cuda" and is_rtx_50_series():
+            cmd.extend(["--compute_type", "float16"])
+
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                check=True,
+                # 正常一段十几秒的音频几十秒就出结果，超时说明模型陷入
+                # 重复循环，直接放弃这一段，别把整次转录拖死
+                timeout=600,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("补漏片段识别超时，跳过该空档")
+            return []
+        srt_path = Path(out_dir) / (Path(clip_path).stem + ".srt")
+        if not srt_path.exists():
+            return []
+        return ASRData.from_srt(srt_path.read_text(encoding="utf-8")).segments
 
     def _get_key(self):
         """获取缓存key"""

@@ -587,6 +587,8 @@ class TranscribeConfig:
     faster_whisper_ff_mdx_kim2: bool = False
     faster_whisper_one_word: bool = True
     faster_whisper_prompt: Optional[str] = None
+    # 自动补漏：把被整段跳过的语音区间单独重转后合回时间轴
+    faster_whisper_auto_fill: bool = True
     # 断句停顿阈值（毫秒）：停顿达到它就断句。
     # faster-whisper 自身默认是 3 秒，会把中间停顿 1~2 秒的几句话并成一句。
     faster_whisper_max_gap_ms: int = 500

@@ -127,6 +127,8 @@ def _probe_language(
             transcribe_language="",
             need_word_time_stamp=False,
             faster_whisper_model=probe_model,
+            # 探测样本只有 24 秒，别为它跑补漏
+            faster_whisper_auto_fill=False,
         )
         asr = _create_asr_instance(probe_path, probe_config, cancel_token)
         data = asr.run(callback=_scaled_callback(callback, 2, 18))
@@ -321,6 +323,7 @@ def _create_faster_whisper_asr(
         "ff_mdx_kim2": config.faster_whisper_ff_mdx_kim2,
         "one_word": config.faster_whisper_one_word,
         "prompt": config.faster_whisper_prompt,
+        "auto_fill": config.faster_whisper_auto_fill,
         # 换人停顿阈值：超过就断句，避免两个人说的话并成一句
         "max_gap_ms": config.faster_whisper_max_gap_ms,
         "cancel_token": cancel_token,

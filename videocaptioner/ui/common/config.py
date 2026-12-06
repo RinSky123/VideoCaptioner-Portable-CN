@@ -222,6 +222,10 @@ class Config(QConfig):
     )
     # 提示词
     faster_whisper_prompt = ConfigItem("FasterWhisper", "Prompt", "")
+    # 漏段补齐：大段没人声的空白会单独重转一次
+    faster_whisper_auto_fill = ConfigItem(
+        "FasterWhisper", "AutoFill", True, BoolValidator()
+    )
 
     # ------------------- Whisper API 配置 -------------------
     whisper_api_base = ConfigItem("WhisperAPI", "WhisperApiBase", "")

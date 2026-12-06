@@ -160,6 +160,7 @@ class TaskFactory:
             faster_whisper_ff_mdx_kim2=cfg.faster_whisper_ff_mdx_kim2.value,
             faster_whisper_one_word=cfg.faster_whisper_one_word.value,
             faster_whisper_prompt=cfg.faster_whisper_prompt.value,
+            faster_whisper_auto_fill=cfg.faster_whisper_auto_fill.value,
             # 换人停顿阈值：超过就断句，避免两个人说的话并成一句
             faster_whisper_max_gap_ms=cfg.speaker_gap_ms.value,
             # 单行字幕最大长度：中日韩按字，其它语言按单词

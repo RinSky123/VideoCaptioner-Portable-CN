@@ -1371,6 +1371,15 @@ class FasterWhisperSettingWidget(QWidget):
             self.other_group,
         )
 
+        # 自动补漏
+        self.auto_fill_card = SwitchSettingCard(
+            FIF.SYNC,
+            self.tr("自动补漏"),
+            self.tr("识别时被整段跳过的语音区间单独重转一次，减少字幕缺失"),
+            cfg.faster_whisper_auto_fill,
+            self.other_group,
+        )
+
         # 提示词
         self.prompt_card = LineEditSettingCard(
             cfg.faster_whisper_prompt,
@@ -1395,6 +1404,7 @@ class FasterWhisperSettingWidget(QWidget):
         # 添加其他设置的卡片
         self.other_group.addSettingCard(self.ff_mdx_kim2_card)
         self.other_group.addSettingCard(self.one_word_card)
+        self.other_group.addSettingCard(self.auto_fill_card)
         self.other_group.addSettingCard(self.prompt_card)
 
 
