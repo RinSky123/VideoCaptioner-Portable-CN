@@ -107,6 +107,20 @@ class SubtitleThread(QThread):
     def set_custom_prompt_text(self, text: str):
         self.custom_prompt_text = text
 
+    def _safe_step(self, name: str, func):
+        """执行翻译后的整理步骤；失败只记日志，不把整次任务打成失败。
+
+        翻译本身已经成功，后面的去标点、合并、静音吸附属于锦上添花，
+        任何一步出错都不该让用户丢掉已经译好的字幕。
+        """
+        try:
+            return func()
+        except CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("%s失败，保留当前结果：%s", name, exc)
+            return None
+
     def _setup_llm_config(self) -> SubtitleConfig:
         """验证 LLM 配置并设置环境变量，返回 SubtitleConfig"""
         config = self.task.subtitle_config
@@ -313,7 +327,7 @@ class SubtitleThread(QThread):
 
                 # 移除末尾标点符号（可在字幕设置里关掉）
                 if subtitle_config.remove_punctuation:
-                    asr_data.remove_punctuation()
+                    self._safe_step("去除末尾标点", asr_data.remove_punctuation)
                 # 语义球翻译：同一句译文被字数规则拆开的几段并回一条
                 if self._spheres_rebuilt:
                     # 合并后别超过翻译字幕的字数上限，太长就保持拆分
@@ -323,10 +337,16 @@ class SubtitleThread(QThread):
                         in _CJK_TARGET_LANGUAGES
                         else subtitle_config.max_word_count_english
                     )
-                    collapsed = collapse_segments_by_translation(
-                        asr_data, line_limit
+                    collapsed = self._safe_step(
+                        "合并同句",
+                        lambda: collapse_segments_by_translation(
+                            asr_data, line_limit
+                        ),
                     )
-                    if len(collapsed.segments) != len(asr_data.segments):
+                    if (
+                        collapsed is not None
+                        and len(collapsed.segments) != len(asr_data.segments)
+                    ):
                         asr_data = collapsed
                 self.update_all.emit(asr_data.to_json())
 
@@ -341,22 +361,30 @@ class SubtitleThread(QThread):
             if strict_word_timing:
                 logger.info("词级时间戳模式：跳过静音边界吸附，保留模型原始时间")
             if self.task.video_path and not strict_word_timing:
-                asr_data = snap_timestamps_to_speech(
-                    asr_data,
-                    self.task.video_path,
-                    min_silence_ms=min(300, subtitle_config.speaker_gap_ms),
-                    cancel_token=self.cancel_token,
-                    audio_track_index=getattr(
-                        self.task, "selected_audio_track_index", 0
+                snapped = self._safe_step(
+                    "静音吸附",
+                    lambda: snap_timestamps_to_speech(
+                        asr_data,
+                        self.task.video_path,
+                        min_silence_ms=min(300, subtitle_config.speaker_gap_ms),
+                        cancel_token=self.cancel_token,
+                        audio_track_index=getattr(
+                            self.task, "selected_audio_track_index", 0
+                        ),
+                        pad_ms=250,
                     ),
-                    pad_ms=250,
                 )
-            asr_data.enforce_timing()
-            # 字幕不能比视频长：片尾静音/重复台词常把最后一句推到片外
+                if snapped is not None:
+                    asr_data = snapped
+            self._safe_step("时间轴修正", asr_data.enforce_timing)
+            # 字幕不能比视频长：片尾静音/重复台词常把最后一句推到屏外
             if self.task.video_path:
                 duration_ms = get_media_duration_ms(self.task.video_path)
                 if duration_ms:
-                    asr_data.clamp_to_duration(duration_ms)
+                    self._safe_step(
+                        "片长裁剪",
+                        lambda: asr_data.clamp_to_duration(duration_ms),
+                    )
             self.update_all.emit(asr_data.to_json())
 
             # 5. 保存字幕（统一 SRT，文件名带语言标注）
@@ -377,7 +405,9 @@ class SubtitleThread(QThread):
             self.progress.emit(100, self.tr("已取消"))
         except Exception as e:
             logger.exception(f"字幕处理失败: {str(e)}")
-            self.error.emit(str(e))
+            # 带上异常类型，方便用户反馈时直接看出是网络、解析还是逻辑错误
+            detail = str(e) or type(e).__name__
+            self.error.emit(f"{type(e).__name__}: {detail}")
             self.progress.emit(100, self.tr("字幕处理失败"))
         finally:
             clear_task_context()
