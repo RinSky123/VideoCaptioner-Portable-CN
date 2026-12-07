@@ -36,9 +36,9 @@
 
 | 文件 | 大小 | 给谁用 |
 |---|---|---|
-| `VideoCaptioner-1.4.5.3-Setup.exe` | 231 MB | **想安装到系统**：双击安装，带开始菜单和卸载项 |
-| `VideoCaptioner-1.4.5.3-Portable-Full.zip` | 374 MB | **免安装**：解压后双击 `VideoCaptioner.exe` |
-| `VideoCaptioner-1.4.5.3-Update.zip` | 46 MB | **已装旧版**：程序内「设置 → 关于 → 增量更新」选它 |
+| `VideoCaptioner-1.4.5.4-Setup.exe` | 230 MB | **想安装到系统**：双击安装，带开始菜单和卸载项 |
+| `VideoCaptioner-1.4.5.4-Portable-Full.zip` | 374 MB | **免安装**：解压后双击 `VideoCaptioner.exe` |
+| `VideoCaptioner-1.4.5.4-Update.zip` | 46 MB | **已装旧版**：程序内「设置 → 关于 → 增量更新」选它 |
 
 安装版和免安装版功能完全一致，按自己的使用习惯选一个即可。
 
