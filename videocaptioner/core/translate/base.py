@@ -2,6 +2,7 @@
 
 import atexit
 import threading
+import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List, Optional
@@ -17,6 +18,13 @@ logger = setup_logger("subtitle_translator")
 
 class BaseTranslator(ABC):
     """翻译器基类"""
+
+    # 单块翻译失败后的重试次数（网络抖动、限流、超时都能自愈）
+    CHUNK_RETRY_ATTEMPTS = 3
+    # 重试退避基数：1s → 2s → 4s
+    CHUNK_RETRY_BASE_DELAY = 1.0
+    # 失败条目超过这个比例才让整个任务失败；零散漏译保留原文继续
+    FATAL_FAIL_RATE = 0.9
 
     def __init__(
         self,
@@ -103,16 +111,19 @@ class BaseTranslator(ABC):
                 failed_count += len(future_to_chunk[future])
                 translated_list.extend(future_to_chunk[future])
 
-        # Raise if all or most translations failed
+        # 只有几乎全挂才算任务失败；零散漏译保留原文继续，
+        # 否则一次网络抖动就会让整段字幕白翻。
         if failed_count > 0 and total_segments > 0:
             fail_rate = failed_count / total_segments
-            if fail_rate >= 0.5:
+            if failed_count == total_segments or fail_rate >= self.FATAL_FAIL_RATE:
                 raise RuntimeError(
                     f"Translation failed: {failed_count}/{total_segments} segments failed "
                     f"({fail_rate:.0%}). Check your API key and network connection."
                 )
-            elif failed_count > 0:
-                logger.warning(f"Translation partially failed: {failed_count}/{total_segments} segments")
+            logger.warning(
+                "Translation partially failed: %d/%d segments (%.0f%%)",
+                failed_count, total_segments, fail_rate * 100,
+            )
 
         return translated_list
 
@@ -170,7 +181,28 @@ class BaseTranslator(ABC):
                 logger.warning("Ignoring cached translation with empty/unreliable results")
                 self._cache.delete(cache_key)
 
-            result = self._translate_chunk(chunk)
+            # 网络抖动、限流、超时都会让整块翻译失败，直接放弃会让
+            # 一次抖动打挂一半批次、整个任务报失败。这里先退避重试，
+            # 仍然失败才交给上层按失败率判断。
+            last_exc: Optional[Exception] = None
+            result = None
+            for attempt in range(self.CHUNK_RETRY_ATTEMPTS):
+                try:
+                    result = self._translate_chunk(chunk)
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if attempt + 1 >= self.CHUNK_RETRY_ATTEMPTS:
+                        break
+                    delay = self.CHUNK_RETRY_BASE_DELAY * (2 ** attempt)
+                    logger.warning(
+                        "翻译块失败，%.1f 秒后重试（第 %d/%d 次）：%s",
+                        delay, attempt + 1, self.CHUNK_RETRY_ATTEMPTS, exc,
+                    )
+                    time.sleep(delay)
+            if last_exc is not None:
+                raise last_exc
 
             # 译空的条目用另一块「已译好」的原文交叉补齐：两块的词语
             # 互不相同，模型无法把原文原样填回去，补上的就是真译文，
