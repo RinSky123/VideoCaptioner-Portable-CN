@@ -203,6 +203,9 @@ class SubtitleInterface(QWidget):
         self.setAcceptDrops(True)
         self.task: Optional[SubtitleTask] = None
         self.subtitle_path: Optional[str] = None
+        # 载入的字幕文件原本是不是双语。写回原文件时按原样写：
+        # 单语文件只写原文，避免翻译后再点开始把译文混进原文件。
+        self._source_bilingual: bool = False
         self.custom_prompt_text: str = cfg.custom_prompt_text.value
         self.setAttribute(Qt.WA_DeleteOnClose)  # type: ignore
         self._init_ui()
@@ -445,6 +448,9 @@ class SubtitleInterface(QWidget):
         original_subtitle_save_path = Path(str(self.task.subtitle_path))
         asr_data = ASRData.from_subtitle_file(str(original_subtitle_save_path))
         self.model._data = asr_data.to_json()
+        self._source_bilingual = any(
+            (seg.translated_text or "").strip() for seg in asr_data.segments
+        )
         self.model.layoutChanged.emit()
         self.status_label.setText(self.tr("已加载文件"))
 
@@ -462,6 +468,24 @@ class SubtitleInterface(QWidget):
             if candidate.is_file():
                 return str(candidate)
         return None
+
+    def _write_back_to_source(self) -> None:
+        """把表格当前状态写回打开的原字幕文件。
+
+        只在原文件本来就是双语时才写双语：单语文件翻译后再点开始，
+        表格里已经有译文，用默认布局会把原文+译文混进原文件，
+        下次载入时还会被当成双语，译文反复叠加。
+        """
+        if not self.model._data or not self.subtitle_path:
+            return
+        write_layout = (
+            SubtitleLayoutEnum.ORIGINAL_ON_TOP
+            if self._source_bilingual
+            else SubtitleLayoutEnum.ONLY_ORIGINAL
+        )
+        ASRData.from_json(self.model._data).to_srt(
+            save_path=self.subtitle_path, layout=write_layout
+        )
 
     def start_subtitle_optimization(self, need_create_task: bool = True) -> None:
         if self._is_processing():
@@ -481,8 +505,7 @@ class SubtitleInterface(QWidget):
 
         if need_create_task:
             # 将当前表格状态写回原文件，保留用户的合并/删除/编辑
-            if self.model._data:
-                ASRData.from_json(self.model._data).to_srt(save_path=self.subtitle_path)
+            self._write_back_to_source()
             self.task = TaskFactory.create_subtitle_task(file_path=self.subtitle_path)
             # 单独打开字幕时，如果同目录有同名视频，也拿来做静音对齐；
             # 这样单独翻译/校对也能修正横跨静音的时间轴。
@@ -662,6 +685,9 @@ class SubtitleInterface(QWidget):
         self.subtitle_path = file_path
         asr_data = ASRData.from_subtitle_file(file_path)
         self.model._data = asr_data.to_json()
+        self._source_bilingual = any(
+            (seg.translated_text or "").strip() for seg in asr_data.segments
+        )
         self.model.layoutChanged.emit()
         self.status_label.setText(self.tr("已加载文件"))
 
