@@ -532,12 +532,16 @@ def rebuild_from_spheres(
     return ASRData(result)
 
 
-def collapse_segments_by_translation(asr_data: ASRData) -> ASRData:
+def collapse_segments_by_translation(
+    asr_data: ASRData, max_line_length: Optional[int] = None
+) -> ASRData:
     """语义球翻译后相邻碎片各分到半句话，屏幕上其实是一句话，并回一条。
 
     断句只看句末标点（不看短停顿）：同一句话被 0.5 秒停顿分开时，
-    1500ms 以内的窄缝仍然算同一句。
+    1500ms 以内的窄缝仍然算同一句。合并后的原文超过 max_line_length
+    时不合并，避免一条字幕太长。
     """
+    max_line_length = int(max_line_length or 0)
     segs = [seg for seg in asr_data.segments if (seg.text or "").strip()]
     if not segs:
         return asr_data
@@ -545,14 +549,13 @@ def collapse_segments_by_translation(asr_data: ASRData) -> ASRData:
     for seg in segs:
         if merged:
             previous = merged[-1]
-            current = seg.text.rstrip()
             gap = seg.start_time - previous.end_time
-            unfinished = (
-                not _ends_with_sentence_punct(previous.text)
-                and not current[:1].isupper()
-                or not _ends_with_sentence_punct(previous.text)
-            )
-            if unfinished and gap <= 1500:
+            unfinished = not _ends_with_sentence_punct(previous.text)
+            joined_len = len((previous.text or "").strip()) + len(
+                (seg.text or "").strip()
+            ) + 1
+            too_long = bool(max_line_length) and joined_len > max_line_length
+            if unfinished and gap <= 1500 and not too_long:
                 previous.text = _join_text(previous.text, seg.text)
                 previous.translated_text = _join_text(
                     previous.translated_text, seg.translated_text

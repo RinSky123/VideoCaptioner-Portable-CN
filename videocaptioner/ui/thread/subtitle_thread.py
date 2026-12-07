@@ -22,7 +22,7 @@ from videocaptioner.core.llm.context import (
 from videocaptioner.core.optimize.optimize import SubtitleOptimizer
 from videocaptioner.core.split.split import SubtitleSplitter
 from videocaptioner.core.translate.factory import TranslatorFactory
-from videocaptioner.core.translate.types import TranslatorType
+from videocaptioner.core.translate.types import TargetLanguage, TranslatorType
 from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.sentence_refine import (
@@ -37,6 +37,15 @@ from videocaptioner.core.utils.silence_refine import (
 )
 from videocaptioner.core.utils.text_utils import count_words, is_mainly_cjk
 from videocaptioner.core.utils.video_utils import get_media_duration_ms
+
+# 译文是中日韩文字时，合并上限按“字”算，其余语言按“词”算
+_CJK_TARGET_LANGUAGES = {
+    TargetLanguage.SIMPLIFIED_CHINESE,
+    TargetLanguage.TRADITIONAL_CHINESE,
+    TargetLanguage.JAPANESE,
+    TargetLanguage.KOREAN,
+    TargetLanguage.CANTONESE,
+}
 
 SERVICE_TO_TYPE = {
     TranslatorServiceEnum.OPENAI: TranslatorType.OPENAI,
@@ -307,8 +316,15 @@ class SubtitleThread(QThread):
                     asr_data.remove_punctuation()
                 # 语义球翻译：同一句译文被字数规则拆开的几段并回一条
                 if self._spheres_rebuilt:
+                    # 合并后别超过翻译字幕的字数上限，太长就保持拆分
+                    line_limit = (
+                        subtitle_config.max_word_count_cjk
+                        if subtitle_config.target_language
+                        in _CJK_TARGET_LANGUAGES
+                        else subtitle_config.max_word_count_english
+                    )
                     collapsed = collapse_segments_by_translation(
-                        asr_data, subtitle_config.max_word_count_cjk
+                        asr_data, line_limit
                     )
                     if len(collapsed.segments) != len(asr_data.segments):
                         asr_data = collapsed
