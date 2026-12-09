@@ -1798,11 +1798,11 @@ class WaveformWidget(QWidget):
                     self._extend_selection(index)
                     self.seekRequested.emit(self._ms_at(event.x()))
                     return
-                # 普通点击：只选这一条，点哪里就跳哪里
+                # 普通点击：只选这一条。定位交给选中逻辑（句中点居中），
+                # 这里不要再按鼠标位置 seek 一次，否则会把居中覆盖掉。
                 self._selected = [index]
                 self._selection_anchor = index
                 self.segmentSelected.emit(index)
-                self.seekRequested.emit(self._ms_at(event.x()))
                 self.update()
                 return
             # 字幕块之间的空白：拖出选框批量选择
@@ -5102,17 +5102,9 @@ class SubtitleInspectorPage(QWidget):
             return
         player = self.video.vlc_player
         if not paused and not self._play_state:
+            # 以界面（波形）位置为准。播放条滑块的数值可能还是拖动前
+            # 的旧值，曾经拿它兜底反而导致“从原位置开始播放”。
             target = int(getattr(self.waveform, "_position_ms", 0))
-            # 点/拖播放条后界面位置可能还没同步到波形上，恢复播放前
-            # 先采纳滑条显示的位置，否则会从播放条跳转前的老位置继续。
-            try:
-                slider = self.video.playBar.progressSlider
-                if slider.maximum() > 0:
-                    slider_value = int(slider.value())
-                    if abs(slider_value - target) > 100:
-                        target = slider_value
-            except Exception:
-                pass
             try:
                 player.setPosition(target)
             except Exception:
@@ -5184,7 +5176,9 @@ class SubtitleInspectorPage(QWidget):
         try:
             # 拖动开始时已经暂停过，这里只 seek；不再每帧 set_pause
             # （libmpv 设置 pause 属性会阻塞约 50ms）。
-            self.video.vlc_player._player.set_time(int(target_ms))
+            # 用播放器的精确 seek：直接写 time 属性会按关键帧跳，
+            # 往回拖时画面容易停在旧位置或干脆不刷新。
+            self.video.vlc_player.setPosition(int(target_ms))
         except Exception:
             pass
 
@@ -5202,7 +5196,7 @@ class SubtitleInspectorPage(QWidget):
         if abs(delta) < 8:
             return
         try:
-            self.video.vlc_player._player.set_time(target)
+            self.video.vlc_player.setPosition(int(target))
         except Exception:
             pass
         self._last_scrub_seek_ms = target
@@ -5305,6 +5299,10 @@ class SubtitleInspectorPage(QWidget):
                 self.video.vlc_player.setMuted(False)
         except Exception:
             pass
+        # 精确 seek 是异步的，落位前播放器还会报几次旧位置。
+        # 这段时间内忽略这些回报，否则波形会被拉回拖动前的位置，
+        # 再点播放就从老位置开始。
+        self._position_guard_until = time.monotonic() + 0.6
         self._scrubbing = False
         self._scrub_paused = False
         self._scrub_seek_pending = False
