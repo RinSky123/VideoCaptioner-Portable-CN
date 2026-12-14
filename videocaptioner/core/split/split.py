@@ -104,6 +104,54 @@ def preprocess_segments(
     return new_segments
 
 
+# 切点偏好用的词表
+_CLAUSE_TAIL_CHARS = "，,、；;：:—-–"
+_CLAUSE_WORDS = {
+    "because", "but", "and", "so", "which", "that", "who", "whom",
+    "whose", "when", "while", "if", "although", "though", "unless",
+    "whereas", "since", "antes", "después", "pero", "porque", "cuando",
+    "mais", "parce", "mais", "aber", "weil", "wenn",
+}
+_SUBJECT_WORDS = {
+    "i", "we", "you", "he", "she", "it", "they", "this", "that",
+    "these", "those", "the", "a", "an", "my", "your", "his", "her",
+    "its", "our", "their", "there",
+    "yo", "tú", "él", "ella", "nosotros", "ustedes", "ellos", "ellas",
+    "je", "tu", "il", "elle", "nous", "vous", "ils", "elles",
+    "ich", "du", "er", "sie", "es", "wir", "ihr",
+}
+_CJK_CONJUNCTION_STARTS = (
+    "但是", "可是", "不过", "所以", "因此", "因为", "如果", "要是",
+    "虽然", "即使", "然后", "接着", "而且", "并且", "于是", "否则",
+    "然而", "结果",
+)
+_CJK_SUBJECT_STARTS = (
+    "我们", "你们", "他们", "她们", "它们", "咱们",
+    "我", "你", "他", "她", "它", "您", "这", "那",
+)
+# 这些字通常粘在前一个词后面（看到/走了/他们的），不能切在它们前面
+_CJK_NO_BREAK_BEFORE = set("到了着过得地们的了吗呢吧啊呀嘛")
+# 这些词后面必须紧跟内容（没有…、很不…），不能切在它们后面
+_CJK_NO_BREAK_AFTER = (
+    "没有", "不", "没", "很", "最", "更", "都", "也", "还", "就",
+    "又", "才", "再", "太", "挺", "别",
+)
+
+
+def _first_word(text: str) -> str:
+    parts = (text or "").strip().split()
+    if not parts:
+        return ""
+    return parts[0].strip(".,;:!?，。；：！？\"'“”‘’()（）").lower()
+
+
+def _last_word(text: str) -> str:
+    parts = (text or "").strip().split()
+    if not parts:
+        return ""
+    return parts[-1].strip(".,;:!?，。；：！？\"'“”‘’()（）").lower()
+
+
 class SubtitleSplitter:
     """字幕智能分割器
 
@@ -631,6 +679,49 @@ class SubtitleSplitter:
             groups.append(current)
         return groups
 
+    @staticmethod
+    def _pack_boundary_penalty(
+        left_text: str, right_text: str
+    ) -> int:
+        """给切点打分：分越低越自然。
+
+        以前只按“停顿最大”切，会把主语留在上一行末尾，
+        或者从名词短语中间断开。这里优先标点、连词、主语前。
+        """
+        penalty = 0
+        left = (left_text or "").rstrip()
+        right = (right_text or "").lstrip()
+
+        if left and left[-1] in SubtitleSplitter.SENTENCE_END_CHARS:
+            penalty -= 120
+        if left and left[-1] in _CLAUSE_TAIL_CHARS:
+            penalty -= 60
+        if left.endswith(_CJK_CONJUNCTION_STARTS):
+            # 连词留在上一行末尾（“…但是”/“…因为”）很难读
+            penalty += 120
+        if right.startswith(_CJK_CONJUNCTION_STARTS):
+            penalty -= 60
+        if right.startswith(_CJK_SUBJECT_STARTS):
+            penalty -= 40
+
+        left_word = _last_word(left)
+        right_word = _first_word(right)
+        if left_word in _CLAUSE_WORDS:
+            penalty += 100
+        if right_word in _CLAUSE_WORDS:
+            penalty -= 60
+        if right_word in _SUBJECT_WORDS:
+            penalty -= 40
+        # 主语/限定词留在上一行结尾，最容易把句子读断
+        if left_word in _SUBJECT_WORDS:
+            penalty += 100
+        # 中文粘连：别把“看到”“走了”“他们的”切成两半
+        if right and right[0] in _CJK_NO_BREAK_BEFORE:
+            penalty += 80
+        if left.endswith(_CJK_NO_BREAK_AFTER):
+            penalty += 80
+        return penalty
+
     def _pack_block(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
         """不跨越句末标点，仅按字数上限把一块词打包成字幕。"""
         if not segments:
@@ -653,25 +744,31 @@ class SubtitleSplitter:
                 )
             ]
 
-        # 太长：在最靠近中段、且停顿最大的位置切开
+        # 太长：在中段附近挑一个最自然的切点。
+        # 先按标点/连词/主语打分，分数相同再选停顿大的位置。
         n = len(segments)
         gaps = [
             segments[i + 1].start_time - segments[i].end_time for i in range(n - 1)
         ]
         all_equal = all(abs(gap - gaps[0]) < 1e-6 for gap in gaps)
 
-        if all_equal:
-            split_index = n // 2
+        start_idx = max(n // 6, 0)
+        end_idx = min((5 * n) // 6, n - 2)
+        candidates = list(range(start_idx, max(end_idx, start_idx + 1)))
+        if candidates:
+            def score(i: int) -> tuple:
+                left = "".join(seg.text for seg in segments[: i + 1])
+                right = "".join(seg.text for seg in segments[i + 1 :])
+                penalty = self._pack_boundary_penalty(left, right)
+                # 停顿越大越像句间边界；用毫秒折算成小分差
+                gap_bonus = 0 if all_equal else -min(60, int(gaps[i] / 20))
+                return (penalty + gap_bonus, abs(i - n // 2))
+
+            split_index = min(candidates, key=score)
         else:
-            start_idx = max(n // 6, 1)
-            end_idx = min((5 * n) // 6, n - 2)
-            split_index = max(
-                range(start_idx, max(end_idx, start_idx + 1)),
-                key=lambda i: gaps[i],
-                default=n // 2,
-            )
-            if split_index <= 0 or split_index >= n - 1:
-                split_index = n // 2
+            split_index = n // 2
+        if split_index <= 0 or split_index >= n - 1:
+            split_index = n // 2
 
         first = self._pack_block(segments[: split_index + 1])
         second = self._pack_block(segments[split_index + 1 :])
