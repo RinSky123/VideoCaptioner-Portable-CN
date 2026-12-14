@@ -111,32 +111,86 @@ def split_sentences(text: str) -> List[str]:
 
 
 _CLAUSE_CHARS = "，,、；;：:—-–"
+# 只在从句末尾断开；「は/が/を/に/で/と/も/へ/や/の」这类
+# 格助词后面切开会把主语留在上一句末尾，不再作为断点。
 _CJK_BREAK_WORDS = (
     "から", "まで", "ので", "けど", "けれど", "たら", "なら",
-    "って", "ても", "のに", "ので", "て", "に", "を", "は",
-    "が", "で", "と", "も", "へ", "や", "の",
+    "って", "ても", "のに", "て",
+)
+
+# 这些词前面适合断开：新一句从那一个词开始。
+_CJK_CLAUSE_STARTS = (
+    "但是", "可是", "不过", "所以", "因此", "因为", "如果", "要是",
+    "虽然", "即使", "然后", "接着", "而且", "并且", "于是", "否则",
+    "然而", "结果",
+)
+
+# 主语/指示词前断开，避免「…我」「…这」留在上一句末尾。
+_CJK_SUBJECT_STARTS = (
+    "我们", "你们", "他们", "她们", "它们", "咱们",
+    "我", "你", "他", "她", "它", "您", "这", "那",
 )
 
 
+# 英文的从句起点：在这些词前面断开，下一行自成一句
+_EN_CLAUSE_WORDS = {
+    "because", "but", "and", "so", "which", "that", "who", "whom",
+    "whose", "when", "while", "if", "although", "though", "unless",
+    "whereas", "since", "before", "after", "until", "once",
+}
+
+# 主语/限定词：断在它们后面会把主语甩到上一行末尾
+_EN_SUBJECT_STARTS = {
+    "i", "we", "you", "he", "she", "it", "they", "this", "that",
+    "these", "those", "the", "a", "an", "my", "your", "his", "her",
+    "its", "our", "their", "there", "someone", "somebody",
+    "everyone", "nobody", "nothing",
+}
+
+
 def _safe_cjk_split(text: str) -> int:
-    """给 CJK 长句找一个尽量自然的切分点。"""
+    """给 CJK 长句找一个尽量自然的切分点。
+
+    优先级：标点后 > 连词前 > 主语前 > 从句助词后。
+    这样切出来的两行各自是完整的语块，不会只剩一个主语挂在上一行末尾。
+    """
     middle = len(text) // 2
-    candidates = [
-        index + 1 for index, char in enumerate(text)
-        if char in _CLAUSE_CHARS and 0 < index < len(text) - 1
-    ]
+    scored: List[tuple] = []  # (切分点, 额外代价)
+
+    def add(pos: int, penalty: int) -> None:
+        if 0 < pos < len(text) - 1:
+            scored.append((pos, penalty))
+
+    for index, char in enumerate(text):
+        if char in _CLAUSE_CHARS:
+            add(index + 1, 0)
+    for word in _CJK_CLAUSE_STARTS:
+        start = 0
+        while True:
+            index = text.find(word, start)
+            if index < 0:
+                break
+            add(index, 60)
+            start = index + 1
+    for word in _CJK_SUBJECT_STARTS:
+        start = 0
+        while True:
+            index = text.find(word, start)
+            if index < 0:
+                break
+            add(index, 80)
+            start = index + 1
     for word in _CJK_BREAK_WORDS:
         start = 0
         while True:
             index = text.find(word, start)
             if index < 0:
                 break
-            pos = index + len(word)
-            if 0 < pos < len(text):
-                candidates.append(pos)
+            add(index + len(word), 120)
             start = index + 1
-    if candidates:
-        return min(candidates, key=lambda pos: abs(pos - middle))
+
+    if scored:
+        return min(scored, key=lambda item: abs(item[0] - middle) + item[1])[0]
     return max(1, min(len(text) - 1, middle))
 
 
@@ -221,21 +275,66 @@ def _split_long_text(
     if len(words) <= max_english:
         return [text]
 
-    # 优先在逗号、分号这些从句边界断开
-    clause_positions = []
+    middle = len(words) // 2
+    scored: List[tuple] = []  # (切分点/下一行起点, 额外代价)
+
+    def add(pos: int, penalty: int) -> None:
+        if 0 < pos < len(words) - 1:
+            scored.append((pos, penalty))
+
     for index, word in enumerate(words[:-1]):
         if word and word[-1] in _CLAUSE_CHARS:
-            clause_positions.append(index + 1)
-    if clause_positions:
-        middle = len(words) // 2
-        cut = min(clause_positions, key=lambda pos: abs(pos - middle))
+            add(index + 1, 0)
+    for index, word in enumerate(words[1:], start=1):
+        lowered = word.strip(".,;:!?\"'()").lower()
+        if lowered in _EN_CLAUSE_WORDS:
+            add(index, 60)
+        elif lowered in _EN_SUBJECT_STARTS:
+            add(index, 80)
+    # 上一行以 “the / my / I / we…” 这类主语或限定词结尾也很别扭
+    for index, word in enumerate(words[:-1]):
+        if word.strip(".,;:!?\"'()").lower() in _EN_SUBJECT_STARTS:
+            add(index + 1, 140)
+
+    if scored:
+        cut = min(scored, key=lambda item: abs(item[0] - middle) + item[1])[0]
     else:
-        cut = max(1, min(len(words) - 1, len(words) // 2))
+        cut = max(1, min(len(words) - 1, middle))
 
     return (
         _split_long_text(" ".join(words[:cut]), max_cjk, max_english)
         + _split_long_text(" ".join(words[cut:]), max_cjk, max_english)
     )
+
+
+# 这些词开头通常意味着新的一句开始，不能并进上一句
+_EN_SENTENCE_STARTERS = {
+    # 英语
+    "i", "we", "you", "he", "she", "it", "they", "this", "that",
+    "there", "who", "what", "when", "where", "why", "how",
+    "no", "yes", "not",
+    # 西班牙语 / 法语 / 德语的主语代词（小写形式）
+    "yo", "tu", "él", "ella", "nosotros", "nosotras", "ustedes",
+    "ellos", "ellas",
+    "je", "il", "elle", "nous", "vous", "ils", "elles",
+    "ich", "du", "er", "sie", "es", "wir", "ihr",
+}
+
+
+def _starts_new_sentence(text: str) -> bool:
+    """粗略判断这一段是不是新一句的开头。
+
+    有大小写的语言看首字母；首词是主语/疑问词也算。
+    以前这里只看“短尾巴”，结果把“我不知道”这种主语直接
+    并到了上一句末尾。
+    """
+    stripped = (text or "").strip().lstrip("\"'“”‘’(")
+    if not stripped:
+        return False
+    if stripped[0].isupper():
+        return True
+    first = stripped.split()[0].strip(".,;:!?\"'()").lower()
+    return first in _EN_SENTENCE_STARTERS
 
 
 def _ends_with_sentence_punct(text: str) -> bool:
@@ -398,14 +497,15 @@ def normalize_sentences(
             merged.append(current)
             continue
         gap = current.start_time - previous.end_time
-        short_tail = len(current.text.split()) <= 4 and gap <= 1200
         if (
             not _ends_with_sentence_punct(previous.text)
             and gap <= max_unfinished_gap_ms
             and (
                 _ends_with_clause_punct(previous.text)
-                or current.text[:1].islower()
-                or short_tail
+                or (
+                    current.text[:1].islower()
+                    and not _starts_new_sentence(current.text)
+                )
             )
         ):
             previous.text = _join_text(previous.text, current.text)

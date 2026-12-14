@@ -35,7 +35,6 @@ from videocaptioner.core.utils.silence_refine import (
     refine_timestamps_with_silence,
     snap_timestamps_to_speech,
 )
-from videocaptioner.core.utils.text_utils import count_words, is_mainly_cjk
 from videocaptioner.core.utils.video_utils import get_media_duration_ms
 
 # 译文是中日韩文字时，合并上限按“字”算，其余语言按“词”算
@@ -172,11 +171,7 @@ class SubtitleThread(QThread):
             if self.task.video_path and not asr_data.is_word_timestamp():
                 # 修正前先按标点切成完整句子，避免一条长句被静音/字数
                 # 拆成跨句的碎片，导致文字和时间对不上。
-                asr_data = normalize_sentences(
-                    asr_data,
-                    max_word_count_cjk=subtitle_config.max_word_count_cjk,
-                    max_word_count_english=subtitle_config.max_word_count_english,
-                )
+                asr_data = self._maybe_normalize(subtitle_config, asr_data)
                 self.progress.emit(1, self.tr("分析音频停顿…"))
                 try:
                     refined = refine_timestamps_with_silence(
@@ -237,16 +232,11 @@ class SubtitleThread(QThread):
 
             # 最后再整理一次：把被停顿拆开的半句拼回去，
             # 并把一条里塞了多句的情况按句末标点切开。
-            # 即使没开「字幕分割」，这一步也照做，保证一句一条。
-            if not asr_data.is_word_timestamp():
-                normalized = normalize_sentences(
-                    asr_data,
-                    max_word_count_cjk=subtitle_config.max_word_count_cjk,
-                    max_word_count_english=subtitle_config.max_word_count_english,
-                )
-                if normalized is not asr_data:
-                    asr_data = normalized
-                    self.update_all.emit(asr_data.to_json())
+            # 关闭「字幕分割」时这一步跳过，保持原样。
+            normalized = self._maybe_normalize(subtitle_config, asr_data)
+            if normalized is not asr_data:
+                asr_data = normalized
+                self.update_all.emit(asr_data.to_json())
             self.cancel_token.check()
 
             # 3. 优化字幕
@@ -272,14 +262,9 @@ class SubtitleThread(QThread):
                 asr_data = optimizer.optimize_subtitle(asr_data)
                 # 优化模型可能把几句又合在一起，这里再整理一次。
                 # 必须先按标点整理，再决定是否去掉末尾标点。
-                if not asr_data.is_word_timestamp():
-                    normalized = normalize_sentences(
-                        asr_data,
-                        max_word_count_cjk=subtitle_config.max_word_count_cjk,
-                        max_word_count_english=subtitle_config.max_word_count_english,
-                    )
-                    if normalized is not asr_data:
-                        asr_data = normalized
+                normalized = self._maybe_normalize(subtitle_config, asr_data)
+                if normalized is not asr_data:
+                    asr_data = normalized
                 if subtitle_config.remove_punctuation:
                     asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
@@ -541,24 +526,25 @@ class SubtitleThread(QThread):
     def _should_split(subtitle_config: SubtitleConfig, asr_data: ASRData) -> bool:
         """判断是否需要断句。
 
-        除了用户主动开启「字幕分割」外，下面两种情况也必须断：
-        - 数据本身是词级时间戳（不合并就没法看）；
-        - 某条字幕已经超过单条字数上限（日文/韩文 ASR 常见）。
+        开关关闭时不做任何断句/合并处理；唯一的例外是词级时间戳：
+        不合并就是一条字幕一个词，没法正常显示。
         """
-        if subtitle_config.need_split or asr_data.is_word_timestamp():
+        if subtitle_config.need_split:
             return True
+        return asr_data.is_word_timestamp()
 
-        texts = [seg.text for seg in asr_data.segments]
-        if not texts:
-            return False
-
-        sample = "".join(texts)
-        max_count = (
-            subtitle_config.max_word_count_cjk
-            if is_mainly_cjk(sample)
-            else subtitle_config.max_word_count_english
+    @staticmethod
+    def _maybe_normalize(
+        subtitle_config: SubtitleConfig, asr_data: ASRData
+    ) -> ASRData:
+        """按需整理成一句一条；关闭断句时原样返回。"""
+        if not subtitle_config.need_split and not asr_data.is_word_timestamp():
+            return asr_data
+        return normalize_sentences(
+            asr_data,
+            max_word_count_cjk=subtitle_config.max_word_count_cjk,
+            max_word_count_english=subtitle_config.max_word_count_english,
         )
-        return any(count_words(text) > max_count for text in texts)
 
     def need_llm(self, subtitle_config: SubtitleConfig, asr_data: ASRData):
         # 公益模型没有 API Key，字词级断句改用规则实现
