@@ -602,7 +602,6 @@ class TranscodeInterface(QWidget):
         # 音频轨序号 -> 要保留的声道下标；没有记录表示原样保留全部声道
         self.audio_channel_selection: dict = {}
         self.audio_channel_buttons: dict = {}
-        self.audio_quick_buttons: dict = {}
         # 每个视频文件独立保存轨道勾选、声道和硬字幕设置
         self.video_states: dict = {}
         self._video_probe_queue = []
@@ -793,6 +792,17 @@ class TranscodeInterface(QWidget):
         audio_box = QVBoxLayout()
         audio_head = QHBoxLayout()
         audio_head.addWidget(BodyLabel(self.tr("保留的音轨"), page))
+        # 针对当前视频的全部音轨：一键全 C（单声道 ← 中置）/ 恢复默认
+        self.all_center_btn = PushButton(self.tr("全 C"), page)
+        self.all_center_btn.setFixedHeight(26)
+        self.all_center_btn.setToolTip(
+            self.tr("把所有音轨改为单声道，只取中置（C）声道")
+        )
+        self.all_center_btn.clicked.connect(self._apply_all_tracks_center)
+        self.all_default_btn = PushButton(self.tr("默认"), page)
+        self.all_default_btn.setFixedHeight(26)
+        self.all_default_btn.setToolTip(self.tr("所有音轨恢复为全部声道原样保留"))
+        self.all_default_btn.clicked.connect(self._reset_all_tracks_channels)
         a_all = ToolButton(FIF.ACCEPT, page)
         a_all.setToolTip(self.tr("全选"))
         a_all.clicked.connect(lambda: _set_all(self.video_audio_table, True))
@@ -800,15 +810,17 @@ class TranscodeInterface(QWidget):
         a_none.setToolTip(self.tr("全不选"))
         a_none.clicked.connect(lambda: _set_all(self.video_audio_table, False))
         audio_head.addStretch(1)
+        audio_head.addWidget(self.all_center_btn)
+        audio_head.addWidget(self.all_default_btn)
         audio_head.addWidget(a_all)
         audio_head.addWidget(a_none)
         audio_box.addLayout(audio_head)
         self.video_audio_table = _make_track_table(
             [
                 self.tr("保留"), self.tr("音轨"), self.tr("语言 / 名称"),
-                self.tr("编码"), self.tr("声道"), self.tr("快捷"),
+                self.tr("编码"), self.tr("声道"),
             ],
-            [50, 70, 150, 76, 120, 104],
+            [50, 70, 160, 80, 120],
         )
         self.video_audio_table.setToolTip(
             self.tr("双击任意音轨行可修改输出文件里的音轨名称")
@@ -1309,6 +1321,7 @@ class TranscodeInterface(QWidget):
                     self.video_audio_table.blockSignals(False)
                     self.video_sub_table.blockSignals(False)
                 self.media_info.pop("video", None)
+                self._refresh_track_wide_buttons()
                 self.hard_sub_check.setEnabled(False)
                 self.hard_sub_check.blockSignals(True)
                 self.hard_sub_check.setChecked(False)
@@ -1632,7 +1645,6 @@ class TranscodeInterface(QWidget):
         )
         names = names or {}
         self.audio_channel_buttons = {}
-        self.audio_quick_buttons = {}
         table.blockSignals(True)
         try:
             table.setRowCount(len(streams))
@@ -1665,49 +1677,13 @@ class TranscodeInterface(QWidget):
                 table.setCellWidget(row, 4, button)
                 self.audio_channel_buttons[stream.ordinal] = button
 
-                # 快捷操作：全 C 声道 / 恢复默认，不用打开声道弹窗
-                quick = QWidget(table)
-                quick_layout = QHBoxLayout(quick)
-                quick_layout.setContentsMargins(2, 0, 2, 0)
-                quick_layout.setSpacing(4)
-                all_c_btn = PushButton(self.tr("全 C"), quick)
-                all_c_btn.setFixedHeight(24)
-                default_btn = PushButton(self.tr("默认"), quick)
-                default_btn.setFixedHeight(24)
-                has_center = stream.channels > 2
-                all_c_btn.setEnabled(has_center)
-                all_c_btn.setToolTip(
-                    self.tr("所有输出声道都只取中置（C）声道")
-                    if has_center
-                    else self.tr("这条音轨没有中置（C）声道")
-                )
-                default_btn.setToolTip(self.tr("恢复为全部声道原样保留"))
-
-                def _apply_all_c(
-                    checked=False, o=stream.ordinal, n=stream.channels
-                ):
-                    self._apply_all_center_channels(o, n)
-
-                def _reset_channels(
-                    checked=False, o=stream.ordinal, n=stream.channels
-                ):
-                    self._reset_audio_channels(o, n)
-
-                all_c_btn.clicked.connect(_apply_all_c)
-                default_btn.clicked.connect(_reset_channels)
-                quick_layout.addWidget(all_c_btn)
-                quick_layout.addWidget(default_btn)
-                quick_layout.addStretch(1)
-                table.setCellWidget(row, 5, quick)
-                self.audio_quick_buttons[stream.ordinal] = (
-                    all_c_btn, default_btn, has_center
-                )
             if not streams:
                 # 空表头就够了，不要塞一行假的「没有音频轨」，
                 # 那一行会被当成一条音轨，容易被误选。
                 table.setRowCount(0)
         finally:
             table.blockSignals(False)
+        self._refresh_track_wide_buttons()
 
     @staticmethod
     def _plan_is_default(plan: dict, total: int) -> bool:
@@ -1782,27 +1758,55 @@ class TranscodeInterface(QWidget):
                 button.setToolTip(
                     self.tr("选择这条音轨要保留哪些声道（可单选或多选）")
                 )
-        quick = self.audio_quick_buttons.get(ordinal)
-        if quick is not None:
-            all_c_btn, default_btn, has_center = quick
-            all_c_btn.setEnabled(has_center and not self._plan_is_all_center(plan, total))
-            default_btn.setEnabled(not is_default)
+        self._refresh_track_wide_buttons()
 
-    def _apply_all_center_channels(self, ordinal: int, total: int):
-        """一键把所有输出声道都设为只取中置（C）声道。"""
-        if total <= 2:
+    def _refresh_track_wide_buttons(self):
+        """更新标题栏「全 C / 默认」按钮的可用状态。"""
+        center_btn = getattr(self, "all_center_btn", None)
+        default_btn = getattr(self, "all_default_btn", None)
+        if center_btn is None or default_btn is None:
             return
-        self.audio_channel_selection[ordinal] = {
-            "format": "keep",
-            "rows": [[2] for _ in range(total)],
-        }
-        self._refresh_channel_button(ordinal, total)
-        self._update_video_estimate()
+        info = self._current_video_info()
+        streams = info.audio_streams if info is not None else []
+        center_btn.setEnabled(any(s.channels > 2 for s in streams))
+        default_btn.setEnabled(
+            any(
+                not self._plan_is_default(
+                    self.audio_channel_selection.get(s.ordinal), s.channels
+                )
+                for s in streams
+            )
+        )
 
-    def _reset_audio_channels(self, ordinal: int, total: int):
-        """一键恢复默认：全部声道原样保留。"""
-        self.audio_channel_selection.pop(ordinal, None)
-        self._refresh_channel_button(ordinal, total)
+    def _apply_all_tracks_center(self):
+        """把当前视频的所有音轨改为单声道，只取中置（C）声道。"""
+        info = self._current_video_info()
+        if info is None:
+            return
+        changed = False
+        for stream in info.audio_streams:
+            if stream.channels <= 2:
+                # 立体声/单声道没有中置声道，保持不变
+                continue
+            self.audio_channel_selection[stream.ordinal] = {
+                "format": "mono",
+                "rows": [[2]],
+            }
+            changed = True
+        if changed:
+            for stream in info.audio_streams:
+                self._refresh_channel_button(stream.ordinal, stream.channels)
+            self._update_video_estimate()
+
+    def _reset_all_tracks_channels(self):
+        """一键把所有音轨恢复为全部声道原样保留。"""
+        info = self._current_video_info()
+        if info is None:
+            return
+        for stream in info.audio_streams:
+            self.audio_channel_selection.pop(stream.ordinal, None)
+        for stream in info.audio_streams:
+            self._refresh_channel_button(stream.ordinal, stream.channels)
         self._update_video_estimate()
 
     def _choose_audio_channels(self, ordinal: int, total: int):
