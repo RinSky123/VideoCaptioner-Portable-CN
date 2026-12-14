@@ -794,13 +794,17 @@ class TranscodeInterface(QWidget):
         audio_head.addWidget(BodyLabel(self.tr("保留的音轨"), page))
         # 针对当前视频的全部音轨：一键全 C（单声道 ← 中置）/ 恢复默认
         self.all_center_btn = PushButton(self.tr("全 C"), page)
-        self.all_center_btn.setFixedHeight(26)
+        self.all_center_btn.setMinimumWidth(
+            self.all_center_btn.sizeHint().width() + 8
+        )
         self.all_center_btn.setToolTip(
             self.tr("把所有音轨改为单声道，只取中置（C）声道")
         )
         self.all_center_btn.clicked.connect(self._apply_all_tracks_center)
         self.all_default_btn = PushButton(self.tr("默认"), page)
-        self.all_default_btn.setFixedHeight(26)
+        self.all_default_btn.setMinimumWidth(
+            self.all_default_btn.sizeHint().width() + 8
+        )
         self.all_default_btn.setToolTip(self.tr("所有音轨恢复为全部声道原样保留"))
         self.all_default_btn.clicked.connect(self._reset_all_tracks_channels)
         a_all = ToolButton(FIF.ACCEPT, page)
