@@ -52,6 +52,14 @@ PAUSE_SPLIT_MS = 500
 
 # 常见词分割
 PREFIX_WORD_RATIO = 0.6  # 前缀词分割比例
+# 多字连词前切分的阈值更低：攒到 30% 长度就可以在它前面断开
+MULTI_CHAR_CONJUNCTION_RATIO = 0.3
+# 这些双字连词后面一定跟着新分句，不能在它们后面断行
+_MULTI_CHAR_CONJUNCTIONS = {
+    "但是", "可是", "不过", "所以", "因此", "因为", "如果", "要是",
+    "虽然", "即使", "然后", "接着", "而且", "并且", "于是", "否则",
+    "然而", "结果",
+}
 SUFFIX_WORD_RATIO = 0.4  # 后缀词分割比例
 
 # 匹配相关
@@ -130,7 +138,7 @@ _CJK_SUBJECT_STARTS = (
     "我", "你", "他", "她", "它", "您", "这", "那",
 )
 # 这些字通常粘在前一个词后面（看到/走了/他们的），不能切在它们前面
-_CJK_NO_BREAK_BEFORE = set("到了着过得地们的了吗呢吧啊呀嘛")
+_CJK_NO_BREAK_BEFORE = set("到了着过得地们的了吗呢吧啊呀嘛边里上下中内外间前后")
 # 这些词后面必须紧跟内容（没有…、很不…），不能切在它们后面
 _CJK_NO_BREAK_AFTER = (
     "没有", "不", "没", "很", "最", "更", "都", "也", "还", "就",
@@ -401,7 +409,7 @@ class SubtitleSplitter:
         # 1. 先按停顿切块：间隔达到阈值就是两句话（同一个人换气也算）。
         #    默认 1 秒，比原 RULE_SPLIT_GAP（500ms）更贴近"句子边界"的直觉。
         segment_groups = self._group_by_time_gaps(
-            segments, max_gap=self.speaker_gap_ms, check_large_gaps=False
+            segments, max_gap=self.speaker_gap_ms, check_large_gaps=True
         )
         logger.debug(f"Grouped by time gaps: {len(segment_groups)}")
 
@@ -515,7 +523,19 @@ class SubtitleSplitter:
             "for",
             "however",
             "moreover",
-            # 中文
+            # 中文连词（多字连词另有较低的切分阈值，见 _MULTI_CHAR_CONJUNCTIONS）
+            "但是", "可是", "不过", "所以", "因此", "因为", "如果", "要是",
+            "虽然", "即使", "然后", "接着", "而且", "并且", "于是", "否则",
+            "然而", "结果",
+            # 西/法/德 常见连词与主语代词
+            "pero", "y", "o", "sino", "cuando", "porque", "mientras", "aunque",
+            "yo", "tú", "él", "ella", "nosotros", "nosotras", "ustedes",
+            "ellos", "ellas",
+            "mais", "et", "ou", "quand", "parce", "comme",
+            "je", "tu", "il", "elle", "nous", "vous", "ils", "elles",
+            "und", "oder", "aber", "wenn", "weil", "dass",
+            "ich", "du", "er", "sie", "wir", "ihr",
+            # 中文单字
             "和",
             "及",
             "与",
@@ -579,10 +599,44 @@ class SubtitleSplitter:
                 else self.max_word_count_english
             )
 
+            lowered = seg.text.lower()
+            first_token = (
+                lowered.strip().split()[0].strip(".,;:!?\"'()")
+                if lowered.strip()
+                else ""
+            )
+            prefix_hit = None
+            for word in prefix_split_words:
+                if word.isascii():
+                    # 英文等按整词匹配，"y" 不能匹配到 "yo"
+                    if first_token == word:
+                        prefix_hit = word
+                        break
+                elif lowered.startswith(word):
+                    prefix_hit = word
+                    break
+            # 多字连词（但是/所以/然后…）语义上自成一段，阈值放低一点，
+            # 否则会出现「他走进房间但是」这种连词吊在行尾的情况。
+            # 词级时间戳下「但是」可能被拆成「但」「是」两个片段，
+            # 所以往后拼几个片段一起判断
+            lookahead = "".join(seg.text for seg in segments[i : i + 4]).strip()
+            is_multi_conj = any(
+                lookahead.startswith(word) for word in _MULTI_CHAR_CONJUNCTIONS
+            )
+            prefix_ratio = (
+                MULTI_CHAR_CONJUNCTION_RATIO
+                if is_multi_conj or prefix_hit in _MULTI_CHAR_CONJUNCTIONS
+                else PREFIX_WORD_RATIO
+            )
+            # 剩余片段太少时不切，避免切出单独一个字/词的孤儿行
+            remaining = len(segments) - i
+
             # 前缀词分割
-            if any(
-                seg.text.lower().startswith(word) for word in prefix_split_words
-            ) and len(current_group) >= int(max_word_count * PREFIX_WORD_RATIO):
+            if (
+                (prefix_hit is not None or is_multi_conj)
+                and len(current_group) >= int(max_word_count * prefix_ratio)
+                and remaining >= 2
+            ):
                 result.append(current_group)
                 logger.debug(f"Split before prefix word {seg.text} ")
                 current_group = []
@@ -591,10 +645,11 @@ class SubtitleSplitter:
             if (
                 i > 0
                 and any(
-                    segments[i - 1].text.lower().endswith(word)
+                    segments[i - 1].text.rstrip().lower().endswith(word)
                     for word in suffix_split_words
                 )
                 and len(current_group) >= int(max_word_count * SUFFIX_WORD_RATIO)
+                and remaining >= 2
             ):
                 result.append(current_group)
                 logger.debug(f"Split after suffix word {segments[i - 1].text} ")
@@ -723,6 +778,40 @@ class SubtitleSplitter:
         return penalty
 
     def _pack_block(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
+        """把一块词打包成字幕。
+
+        先沿用原项目的「常见连接词切分」（主语/连词前、标点/语气词后），
+        拆不开或仍超长的，再按打分规则挑切点。
+        """
+        if not segments:
+            return []
+
+        merged_text = "".join(seg.text for seg in segments)
+        max_word_count = (
+            self.max_word_count_cjk
+            if is_mainly_cjk(merged_text)
+            else self.max_word_count_english
+        )
+
+        # 够短，整块就是一条
+        if count_words(merged_text) <= max_word_count or len(segments) < 2:
+            return [
+                ASRDataSeg(
+                    merged_text.strip(),
+                    segments[0].start_time,
+                    segments[-1].end_time,
+                )
+            ]
+
+        groups = self._split_by_common_words(segments)
+        if len(groups) > 1:
+            result: List[ASRDataSeg] = []
+            for group in groups:
+                result.extend(self._pack_block_by_length(group))
+            return result
+        return self._pack_block_by_length(segments)
+
+    def _pack_block_by_length(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
         """不跨越句末标点，仅按字数上限把一块词打包成字幕。"""
         if not segments:
             return []
@@ -760,6 +849,9 @@ class SubtitleSplitter:
                 left = "".join(seg.text for seg in segments[: i + 1])
                 right = "".join(seg.text for seg in segments[i + 1 :])
                 penalty = self._pack_boundary_penalty(left, right)
+                # 别切出只有一个字/一个词的孤儿行
+                if len(right.strip()) < 2 or len(left.strip()) < 2:
+                    penalty += 100
                 # 停顿越大越像句间边界；用毫秒折算成小分差
                 gap_bonus = 0 if all_equal else -min(60, int(gaps[i] / 20))
                 return (penalty + gap_bonus, abs(i - n // 2))
@@ -770,8 +862,8 @@ class SubtitleSplitter:
         if split_index <= 0 or split_index >= n - 1:
             split_index = n // 2
 
-        first = self._pack_block(segments[: split_index + 1])
-        second = self._pack_block(segments[split_index + 1 :])
+        first = self._pack_block_by_length(segments[: split_index + 1])
+        second = self._pack_block_by_length(segments[split_index + 1 :])
         return first + second
 
     def _merge_processed_segments(
