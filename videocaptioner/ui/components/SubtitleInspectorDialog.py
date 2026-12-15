@@ -3919,11 +3919,14 @@ class SubtitleInspectorPage(QWidget):
 
         bottom.addStretch(1)
         self.hint_label = CaptionLabel(
-            self.tr(
-                "空格播放 · ←/→ 逐帧 · Shift+回车 拆分 · Ctrl+滚轮缩放 · "
-                "双击改字 · 拖框/Ctrl 多选 · Del 删除"
-            ),
+            self.tr("空格播放 · ←/→ 逐帧 · Shift+回车拆分 · Del 删除"),
             self,
+        )
+        self.hint_label.setToolTip(
+            self.tr(
+                "完整快捷键：空格播放 · ←/→ 逐帧 · Shift+回车 拆分 · "
+                "Ctrl+滚轮缩放 · 双击改字 · 拖框/Ctrl 多选 · Del 删除"
+            )
         )
         self.hint_label.setStyleSheet(f"color: {self._dimmer_text};")
         bottom.addWidget(self.hint_label)
