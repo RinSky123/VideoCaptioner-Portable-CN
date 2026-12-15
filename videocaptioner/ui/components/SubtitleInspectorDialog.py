@@ -1826,7 +1826,6 @@ class WaveformWidget(QWidget):
             position = self._ms_at(event.x())
             self._position_ms = max(0, position)
             self.scrubStarted.emit(self._position_ms)
-            self.seekRequested.emit(self._position_ms)
             self.update()
             return
         # 空白处按下：拖动波形视野的同时，播放头下面那一帧/那段声音
@@ -1858,7 +1857,6 @@ class WaveformWidget(QWidget):
             )
             self._target_view_start = self._view_start_ms
             self._emit_view()
-            self.seekRequested.emit(position)
             self.scrubMoved.emit(position)
             self.update()
             return
@@ -1938,7 +1936,6 @@ class WaveformWidget(QWidget):
             # 拖到哪里就到哪里，拖出波形也不取消
             position = max(0, min(self._duration_ms, self._ms_at(event.x())))
             self._position_ms = position
-            self.seekRequested.emit(position)
             self.scrubEnded.emit()
             self.update()
             return
