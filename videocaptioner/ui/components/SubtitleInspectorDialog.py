@@ -3878,6 +3878,9 @@ class SubtitleInspectorPage(QWidget):
         except Exception:
             fixed_playhead = True
         self.fixed_playhead_check.setChecked(fixed_playhead)
+        self.fixed_playhead_check.setSizePolicy(
+            QSizePolicy.Fixed, QSizePolicy.Fixed
+        )
         self.waveform.set_fixed_playhead(fixed_playhead)
         self.fixed_playhead_check.toggled.connect(
             self._on_fixed_playhead_changed
@@ -3897,6 +3900,9 @@ class SubtitleInspectorPage(QWidget):
         except Exception:
             drag_preview = True
         self.drag_preview_check.setChecked(drag_preview)
+        self.drag_preview_check.setSizePolicy(
+            QSizePolicy.Fixed, QSizePolicy.Fixed
+        )
         self.drag_preview_check.toggled.connect(
             self._on_drag_preview_changed
         )
@@ -3919,7 +3925,7 @@ class SubtitleInspectorPage(QWidget):
 
         bottom.addStretch(1)
         self.hint_label = CaptionLabel(
-            self.tr("空格播放 · ←/→ 逐帧 · Shift+回车拆分 · Del 删除"),
+            self.tr("空格播放 · ←/→ 逐帧 · Del 删除"),
             self,
         )
         self.hint_label.setToolTip(
