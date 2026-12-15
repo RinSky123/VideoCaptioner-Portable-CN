@@ -104,9 +104,9 @@ from videocaptioner.config import CACHE_PATH
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import SubtitleLayoutEnum
 from videocaptioner.core.subtitle.subtitle_extractor import ffmpeg_path
-from videocaptioner.core.utils.silence_refine import (
-    align_segments_to_speech,
-    speech_ranges_from_peaks,
+from videocaptioner.core.utils.timeline_align import (
+    compute_model_alignment,
+    models_available,
 )
 from videocaptioner.core.utils.text_utils import count_words
 from videocaptioner.core.utils.video_utils import (
@@ -3139,6 +3139,48 @@ class FullscreenInspectorDialog(QDialog):
         super().keyPressEvent(event)
 
 
+class TimelineAlignThread(QThread):
+    """后台运行小型强制对齐模型，避免长时间卡住界面。"""
+
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, segments, media_path: str, duration_ms: int, parent=None):
+        super().__init__(parent)
+        self._items = [
+            (seg.text or "", int(seg.start_time), int(seg.end_time))
+            for seg in segments
+        ]
+        self.media_path = media_path
+        self.duration_ms = int(duration_ms or 0)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            from videocaptioner.core.asr.asr_data import ASRDataSeg
+
+            items = [
+                ASRDataSeg(text, start, end)
+                for text, start, end in self._items
+            ]
+            result = compute_model_alignment(
+                items,
+                self.media_path,
+                duration_ms=self.duration_ms,
+                progress=lambda done, total, msg: self.progress.emit(
+                    done, total, msg
+                ),
+                cancel=lambda: self._cancelled,
+            )
+            self.done.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class SubtitleInspectorPage(QWidget):
     """主窗口内的精准检查页面（不是弹窗）。"""
 
@@ -3213,6 +3255,7 @@ class SubtitleInspectorPage(QWidget):
         self._ass_reload_timer.timeout.connect(self._rebuild_preview_ass)
         self._scrubbing = False
         self._scrub_preview_enabled = True
+        self._align_thread: Optional[TimelineAlignThread] = None
         self._scrub_was_playing = False
         self._scrub_target_ms = 0
         self._last_scrub_time = 0.0
@@ -3546,8 +3589,8 @@ class SubtitleInspectorPage(QWidget):
         )
         self.align_button.setToolTip(
             self.tr(
-                "根据音频里的真实语音位置，自动把往前或往后跑偏的字幕"
-                "校正回正确位置（可用 Ctrl+Z 撤回）"
+                "用本地小型强制对齐模型（CavaAlign / TinyAligner）根据"
+                "字幕文字和音频重新对齐每条字幕的时间（可用 Ctrl+Z 撤回）"
             )
         )
         self.align_button.clicked.connect(self.auto_align_timeline)
@@ -6428,8 +6471,15 @@ class SubtitleInspectorPage(QWidget):
         )
 
     def auto_align_timeline(self):
-        """自动校正时间轴：把往前/往后跑偏的字幕对齐回真实语音位置。"""
+        """用本地小模型校正时间轴（后台线程执行，可再次点击停止）。"""
         self._apply_script_edits()
+        if (
+            self._align_thread is not None
+            and self._align_thread.isRunning()
+        ):
+            self._align_thread.cancel()
+            self.status_label.setText(self.tr("正在停止校正…"))
+            return
         if not self.segments:
             InfoBar.info(
                 self.tr("没有字幕"),
@@ -6448,69 +6498,84 @@ class SubtitleInspectorPage(QWidget):
                 position=InfoBarPosition.BOTTOM,
             )
             return
-        if not self._peaks:
+        if not models_available():
+            InfoBar.warning(
+                self.tr("对齐模型不可用"),
+                self.tr("程序目录里的对齐模型文件不完整，请重新安装或更新。"),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        try:
+            duration = int(self.waveform._duration_ms or 0)
+            if duration <= 0:
+                duration = int(get_media_duration_ms(self.video_path) or 0)
+        except Exception:
+            duration = 0
+        thread = TimelineAlignThread(
+            list(self.segments), self.video_path, duration, self
+        )
+        thread.progress.connect(self._on_align_progress)
+        thread.done.connect(self._on_align_done)
+        thread.failed.connect(self._on_align_failed)
+        self._align_thread = thread
+        self.align_button.setText(self.tr("停止校正"))
+        self.status_label.setText(self.tr("正在校正时间轴…"))
+        thread.start()
+
+    def _on_align_progress(self, done: int, total: int, message: str):
+        if self._align_thread is None:
+            return
+        if message:
+            self.status_label.setText(message)
+        try:
+            percent = int(done / max(1, total) * 100)
+            self.align_button.setText(
+                self.tr("停止校正 {0}%").format(min(100, max(0, percent)))
+            )
+        except Exception:
+            pass
+
+    def _finish_align_button(self):
+        self.align_button.setText(self.tr("校正时间轴"))
+        self.align_button.setEnabled(True)
+
+    def _on_align_done(self, result):
+        self._align_thread = None
+        self._finish_align_button()
+        message = getattr(result, "message", "") or ""
+        if message == "已取消":
+            self.status_label.setText(self.tr("已取消校正"))
             InfoBar.info(
-                self.tr("波形尚未就绪"),
-                self.tr("音频波形还在分析中，请稍等片刻再点一次。"),
-                duration=3000,
+                self.tr("已取消"),
+                self.tr("已停止校正时间轴，字幕保持不变。"),
+                duration=2500,
                 parent=self,
                 position=InfoBarPosition.BOTTOM,
             )
             return
-        try:
-            speech_ranges = speech_ranges_from_peaks(
-                self._peaks,
-                self._bucket_ms,
-                duration_ms=self.waveform._duration_ms,
-                min_silence_ms=300,
-            )
-        except Exception as e:
-            InfoBar.warning(
-                self.tr("无法分析语音位置"),
-                str(e),
-                duration=4000,
-                parent=self,
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-        if not speech_ranges:
-            InfoBar.warning(
-                self.tr("未检测到明显语音边界"),
-                self.tr(
-                    "音频背景音较连续或波形还未加载完成，无法判断语音位置，"
-                    "字幕保持不变。"
-                ),
-                duration=4000,
-                parent=self,
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-        before_state = self._state_json()
-        self._last_history_time = 0
-        self._snapshot()
-        try:
-            changed = align_segments_to_speech(self.segments, speech_ranges)
-        except Exception as e:
-            changed = 0
-            self._restore_state_json(before_state)
-            InfoBar.warning(
-                self.tr("校正失败"),
-                str(e),
-                duration=4000,
-                parent=self,
-                position=InfoBarPosition.BOTTOM,
-            )
-        if changed <= 0:
-            if self._history and self._history[-1] == before_state:
-                self._history.pop()
-            self._last_history_time = 0
+        changes = dict(getattr(result, "changes", {}) or {})
+        if not changes:
+            self.status_label.setText(self.tr("时间轴无需校正"))
             InfoBar.info(
                 self.tr("时间轴无需校正"),
-                self.tr("所有字幕都已经对齐到语音位置，没有做任何修改。"),
-                duration=3000,
+                message or self.tr("所有字幕都已经对齐到语音位置，没有做任何修改。"),
+                duration=3500,
                 parent=self,
                 position=InfoBarPosition.BOTTOM,
             )
+            return
+        self._last_history_time = 0
+        self._snapshot()
+        applied = 0
+        for idx, (new_start, new_end, _engine, _conf) in changes.items():
+            if 0 <= idx < len(self.segments):
+                self.segments[idx].start_time = int(new_start)
+                self.segments[idx].end_time = int(new_end)
+                applied += 1
+        if applied <= 0:
+            self._history.pop()
             return
         self._rebuild_all()
         if self.segments:
@@ -6518,32 +6583,41 @@ class SubtitleInspectorPage(QWidget):
                 min(self.current_row, len(self.segments) - 1), seek=False
             )
         self._mark_dirty()
+        self.status_label.setText(
+            self.tr("已校正 {0} 条字幕").format(applied)
+        )
+        engines = " / ".join(
+            sorted((getattr(result, "engine_counts", {}) or {}).keys())
+        )
+        detail = (
+            self.tr("已修正 {0} 条偏移字幕").format(applied)
+            + (f"（{engines}）" if engines else "")
+            + self.tr("，其余字幕保持不变；Ctrl+Z 可撤回。")
+        )
         InfoBar.success(
             self.tr("时间轴已校正"),
-            self.tr(
-                "已修正 {0} 条偏移字幕，其余字幕保持不变；Ctrl+Z 可撤回。"
-            ).format(changed),
-            duration=3500,
+            detail,
+            duration=4500,
             parent=self,
             position=InfoBarPosition.BOTTOM,
         )
 
-    def _restore_state_json(self, state_json: str):
-        try:
-            state = json.loads(state_json)
-        except Exception:
-            return
-        restored = [
-            ASRDataSeg(
-                text=text,
-                start_time=start,
-                end_time=end,
-                translated_text=translated,
-            )
-            for text, translated, start, end in state
-        ]
-        self.segments[:] = restored
-        self.asr_data.segments = self.segments
+    def _on_align_failed(self, error: str):
+        self._align_thread = None
+        self._finish_align_button()
+        self.status_label.setText(self.tr("校正失败"))
+        InfoBar.error(
+            self.tr("校正失败"),
+            error,
+            duration=5000,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _cancel_timeline_align(self):
+        thread = getattr(self, "_align_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.cancel()
 
     def save_subtitle_as(self):
         """另存为：复制一份到新位置，当前仍然编辑原文件。"""
@@ -7009,6 +7083,7 @@ class SubtitleInspectorPage(QWidget):
             pass
 
     def hideEvent(self, event):
+        self._cancel_timeline_align()
         self._scrub_timer.stop()
         self._play_clock.stop()
         self._follow_scroll_timer.stop()
