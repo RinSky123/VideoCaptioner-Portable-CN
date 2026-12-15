@@ -267,6 +267,13 @@ class Config(QConfig):
     inspector_drag_preview = ConfigItem(
         "Subtitle", "InspectorDragPreview", True, BoolValidator()
     )
+    # 精准检查字幕：按语义拆分时每条字幕的最大词数
+    inspector_semantic_split_max_words = ConfigItem(
+        "Subtitle",
+        "InspectorSemanticSplitMaxWords",
+        12,
+        RangeValidator(4, 60),
+    )
     # 视频渲染：gpu = libmpv OpenGL（默认）；sw = 软件渲染回退
     video_render_mode = OptionsConfigItem(
         "Video",

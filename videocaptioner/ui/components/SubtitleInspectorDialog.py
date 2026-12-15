@@ -90,6 +90,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     LineEdit,
+    MessageBoxBase,
     PlainTextEdit,
     PrimaryPushButton,
     PushButton,
@@ -108,6 +109,12 @@ from videocaptioner.core.utils.timeline_align import (
     compute_model_alignment,
     models_available,
 )
+from videocaptioner.core.utils.semantic_split import (
+    model_available as semantic_split_model_available,
+    split_subtitles_by_semantics,
+    split_translation_by_weights,
+)
+from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
 from videocaptioner.core.utils.text_utils import count_words
 from videocaptioner.core.utils.video_utils import (
     get_media_duration_ms,
@@ -3181,6 +3188,42 @@ class TimelineAlignThread(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+class SemanticSplitThread(QThread):
+    """后台运行语义拆分模型，避免界面卡住。"""
+
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, texts: List[str], max_words: int, parent=None):
+        super().__init__(parent)
+        self._texts = list(texts)
+        self.max_words = int(max_words)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            from videocaptioner.core.asr.asr_data import ASRDataSeg
+
+            segments = [
+                ASRDataSeg(text or "", 0, 0) for text in self._texts
+            ]
+            result = split_subtitles_by_semantics(
+                segments,
+                self.max_words,
+                progress=lambda done, total, msg: self.progress.emit(
+                    done, total, msg
+                ),
+                cancel=lambda: self._cancelled,
+            )
+            self.done.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class SubtitleInspectorPage(QWidget):
     """主窗口内的精准检查页面（不是弹窗）。"""
 
@@ -3256,6 +3299,7 @@ class SubtitleInspectorPage(QWidget):
         self._scrubbing = False
         self._scrub_preview_enabled = True
         self._align_thread: Optional[TimelineAlignThread] = None
+        self._semantic_split_thread: Optional[SemanticSplitThread] = None
         self._scrub_was_playing = False
         self._scrub_target_ms = 0
         self._last_scrub_time = 0.0
@@ -3711,7 +3755,7 @@ class SubtitleInspectorPage(QWidget):
         self.search_edit = LineEdit(self)
         self.search_edit.setPlaceholderText(self.tr("搜索字幕…"))
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(220)
+        self.search_edit.setMinimumWidth(170)
         self.search_edit.returnPressed.connect(self.find_next)
         search_row.addWidget(self.search_edit)
 
@@ -3725,7 +3769,7 @@ class SubtitleInspectorPage(QWidget):
 
         self.replace_edit = LineEdit(self)
         self.replace_edit.setPlaceholderText(self.tr("替换为…"))
-        self.replace_edit.setMinimumWidth(180)
+        self.replace_edit.setMinimumWidth(130)
         search_row.addWidget(self.replace_edit)
 
         self.replace_button = PushButton(self.tr("替换"), self)
@@ -3746,6 +3790,20 @@ class SubtitleInspectorPage(QWidget):
             lambda: self.split_row_with_dialog(self.current_row)
         )
         search_row.addWidget(self.split_button)
+
+        self.semantic_split_button = PushButton(
+            self.tr("语义拆分"), self, icon=FIF.ALIGNMENT
+        )
+        self.semantic_split_button.setToolTip(
+            self.tr(
+                "根据语义把过长的字幕拆成多条，可设置每条字幕最大词数"
+                "（可用 Ctrl+Z 撤回）"
+            )
+        )
+        self.semantic_split_button.clicked.connect(
+            self.semantic_split_with_dialog
+        )
+        search_row.addWidget(self.semantic_split_button)
 
         self.undo_button = PushButton(self.tr("撤销"), self, icon=FIF.RETURN)
         self.undo_button.clicked.connect(self.undo)
@@ -6619,6 +6677,206 @@ class SubtitleInspectorPage(QWidget):
         if thread is not None and thread.isRunning():
             thread.cancel()
 
+    # ------------------------------------------------------------ 语义拆分字幕
+    def semantic_split_with_dialog(self):
+        """根据语义把超过最大词数的字幕拆成多条字幕。"""
+        self._apply_script_edits()
+        if not self.segments:
+            InfoBar.info(
+                self.tr("没有字幕"),
+                self.tr("请先导入字幕文件，再按语义拆分。"),
+                duration=2500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        if (
+            self._semantic_split_thread is not None
+            and self._semantic_split_thread.isRunning()
+        ):
+            return
+        dialog = SemanticSplitDialog(self.window())
+        if not dialog.exec_():
+            return
+        max_words = int(cfg.inspector_semantic_split_max_words.value or 12)
+        if not any(
+            count_words(seg.text or "") > max_words for seg in self.segments
+        ):
+            InfoBar.info(
+                self.tr("无需拆分"),
+                self.tr("没有超过 {0} 个词的字幕。").format(max_words),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        if not semantic_split_model_available():
+            InfoBar.info(
+                self.tr("语义模型不可用"),
+                self.tr("将使用本地规则按词数拆分。"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+        thread = SemanticSplitThread(
+            [seg.text or "" for seg in self.segments], max_words, self
+        )
+        thread.progress.connect(self._on_semantic_progress)
+        thread.done.connect(self._on_semantic_done)
+        thread.failed.connect(self._on_semantic_failed)
+        self._semantic_split_thread = thread
+        self.semantic_split_button.setEnabled(False)
+        self.semantic_split_button.setText(self.tr("拆分中…"))
+        self.status_label.setText(self.tr("正在按语义拆分…"))
+        thread.start()
+
+    def _on_semantic_progress(self, done: int, total: int, message: str):
+        if self._semantic_split_thread is None:
+            return
+        if message:
+            self.status_label.setText(message)
+        try:
+            percent = int(done / max(1, total) * 100)
+            self.semantic_split_button.setText(
+                self.tr("拆分中 {0}%").format(min(100, max(0, percent)))
+            )
+        except Exception:
+            pass
+
+    def _finish_semantic_button(self):
+        self.semantic_split_button.setEnabled(True)
+        self.semantic_split_button.setText(self.tr("语义拆分"))
+
+    def _semantic_split_bounds(self, row: int, seg, weights: List[int]):
+        pieces_count = len(weights)
+        start, end = int(seg.start_time), int(seg.end_time)
+        duration = max(1, end - start)
+        if pieces_count <= 1:
+            return [start, end]
+        if duration < pieces_count * 60:
+            return [
+                start + int(duration * i / pieces_count)
+                for i in range(pieces_count + 1)
+            ]
+        total = max(1, sum(weights))
+        bounds = [start]
+        acc = 0
+        min_step = max(30, min(120, duration // (pieces_count * 2)))
+        for k in range(pieces_count - 1):
+            acc += max(1, weights[k])
+            estimate = start + int(duration * acc / total)
+            snapped = self._find_quiet_point(row, estimate)
+            snapped = int(round(snapped / 10.0) * 10)
+            remaining = pieces_count - 1 - k
+            low = bounds[-1] + min_step
+            high = end - min_step * remaining
+            if low <= high:
+                snapped = max(low, min(high, snapped))
+            else:
+                snapped = low
+            bounds.append(snapped)
+        bounds.append(end)
+        # 兜底保证严格递增且不越界
+        for i in range(1, len(bounds)):
+            if bounds[i] <= bounds[i - 1]:
+                bounds[i] = bounds[i - 1] + 10
+        if bounds[-1] > end:
+            bounds[-1] = max(end, start + pieces_count)
+        return bounds
+
+    def _on_semantic_done(self, result):
+        self._semantic_split_thread = None
+        self._finish_semantic_button()
+        message = getattr(result, "message", "") or ""
+        if message == "已取消":
+            self.status_label.setText(self.tr("已取消语义拆分"))
+            InfoBar.info(
+                self.tr("已取消"),
+                self.tr("已停止语义拆分，字幕保持不变。"),
+                duration=2500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        pieces_map = dict(getattr(result, "pieces", {}) or {})
+        if not pieces_map:
+            self.status_label.setText(self.tr("没有需要拆分的字幕"))
+            InfoBar.info(
+                self.tr("无需拆分"),
+                message or self.tr("没有超过最大词数的字幕。"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        self._last_history_time = 0
+        self._snapshot()
+        old_count = len(self.segments)
+        new_segments: List[ASRDataSeg] = []
+        first_changed = None
+        for row, seg in enumerate(self.segments):
+            pieces = pieces_map.get(row)
+            if not pieces or len(pieces) < 2:
+                new_segments.append(seg)
+                continue
+            if first_changed is None:
+                first_changed = len(new_segments)
+            weights = [max(1, count_words(piece)) for piece in pieces]
+            bounds = self._semantic_split_bounds(row, seg, weights)
+            translated_pieces = (
+                split_translation_by_weights(seg.translated_text, weights)
+                if (seg.translated_text or "").strip()
+                else [""] * len(pieces)
+            )
+            for k, piece in enumerate(pieces):
+                new_segments.append(
+                    ASRDataSeg(
+                        piece.strip(),
+                        bounds[k],
+                        max(bounds[k] + 1, bounds[k + 1]),
+                        translated_text=(
+                            translated_pieces[k]
+                            if k < len(translated_pieces)
+                            else ""
+                        ),
+                    )
+                )
+        self.segments = new_segments
+        self.asr_data.segments = self.segments
+        self._rebuild_all()
+        if first_changed is not None and first_changed < len(self.segments):
+            self.select_row(first_changed, seek=False)
+        self._mark_dirty()
+        self.status_label.setText(
+            self.tr("已拆分为 {0} 条字幕").format(len(self.segments))
+        )
+        InfoBar.success(
+            self.tr("语义拆分完成"),
+            self.tr(
+                "已把 {0} 条过长字幕拆成多条，共 {1} 条（原 {2} 条）；Ctrl+Z 可撤回。"
+            ).format(len(pieces_map), len(self.segments), old_count),
+            duration=4500,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _on_semantic_failed(self, error: str):
+        self._semantic_split_thread = None
+        self._finish_semantic_button()
+        self.status_label.setText(self.tr("语义拆分失败"))
+        InfoBar.error(
+            self.tr("语义拆分失败"),
+            error,
+            duration=5000,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _cancel_semantic_split(self):
+        thread = getattr(self, "_semantic_split_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.cancel()
+
     def save_subtitle_as(self):
         """另存为：复制一份到新位置，当前仍然编辑原文件。"""
         self._apply_script_edits()
@@ -7084,6 +7342,7 @@ class SubtitleInspectorPage(QWidget):
 
     def hideEvent(self, event):
         self._cancel_timeline_align()
+        self._cancel_semantic_split()
         self._scrub_timer.stop()
         self._play_clock.stop()
         self._follow_scroll_timer.stop()
@@ -7145,6 +7404,38 @@ class SubtitleInspectorPage(QWidget):
             self.table_pane.setVisible(True)
             self.video_pane.setVisible(True)
             self.splitter.setSizes([0, 780, 520])
+
+
+class SemanticSplitDialog(MessageBoxBase):
+    """按语义拆分字幕：设置每条字幕的最大词数。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.titleLabel = BodyLabel(self.tr("根据语义拆分字幕"), self)
+        self.max_words_card = SpinBoxSettingCard(
+            cfg.inspector_semantic_split_max_words,
+            FIF.ALIGNMENT,
+            self.tr("每条字幕最大词数"),
+            self.tr("中文按字、其他语言按词计算（默认 12）"),
+            minimum=4,
+            maximum=60,
+            parent=self,
+        )
+        hint = CaptionLabel(
+            self.tr(
+                "超过上限的字幕会用小型语义模型自动找断点拆成多条，"
+                "时间按文字比例分配并吸附到附近停顿；可用 Ctrl+Z 撤回。"
+            ),
+            self,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: rgba(128,128,128,0.9);")
+        self.viewLayout.addWidget(self.titleLabel)
+        self.viewLayout.addWidget(self.max_words_card)
+        self.viewLayout.addWidget(hint)
+        self.widget.setMinimumWidth(480)
+        self.yesButton.setText(self.tr("开始拆分"))
+        self.cancelButton.setText(self.tr("取消"))
 
 
 class SplitSubtitleDialog(QDialog):
