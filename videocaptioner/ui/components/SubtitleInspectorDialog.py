@@ -6615,14 +6615,36 @@ class SubtitleInspectorPage(QWidget):
             return
         changes = dict(getattr(result, "changes", {}) or {})
         if not changes:
-            self.status_label.setText(self.tr("时间轴无需校正"))
-            InfoBar.info(
-                self.tr("时间轴无需校正"),
-                message or self.tr("所有字幕都已经对齐到语音位置，没有做任何修改。"),
-                duration=3500,
-                parent=self,
-                position=InfoBarPosition.BOTTOM,
+            blocked = (
+                "字幕语言" in message
+                or "不稳定" in message
+                or "不可靠" in message
             )
+            title = (
+                self.tr("未修改时间轴")
+                if blocked
+                else self.tr("时间轴无需校正")
+            )
+            self.status_label.setText(title)
+            if blocked:
+                InfoBar.warning(
+                    title,
+                    message,
+                    duration=5000,
+                    parent=self,
+                    position=InfoBarPosition.BOTTOM,
+                )
+            else:
+                InfoBar.info(
+                    title,
+                    message
+                    or self.tr(
+                        "所有字幕都已经对齐到语音位置，没有做任何修改。"
+                    ),
+                    duration=3500,
+                    parent=self,
+                    position=InfoBarPosition.BOTTOM,
+                )
             return
         self._last_history_time = 0
         self._snapshot()

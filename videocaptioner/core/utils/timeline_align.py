@@ -42,6 +42,38 @@ _SAMPLE_RATE = 16000
 _WINDOW_PAD_MS = 2500
 # 模型结果和原时间相差至少这么多毫秒才改写
 _MIN_CHANGE_MS = 150
+# 单条字幕最多允许移动这么多毫秒，避免模型跑飞后把整条时间挪到别处
+_MAX_SHIFT_MS = 2200
+_LID_MODEL_DIR = _MODEL_DIR / "lid"
+
+_LANG_NAMES = {
+    "zh": "中文",
+    "yue": "粤语",
+    "en": "英语",
+    "fr": "法语",
+    "de": "德语",
+    "es": "西班牙语",
+    "ru": "俄语",
+    "ja": "日语",
+    "ko": "韩语",
+    "it": "意大利语",
+    "pt": "葡萄牙语",
+    "ar": "阿拉伯语",
+    "th": "泰语",
+    "vi": "越南语",
+    "id": "印尼语",
+    "nl": "荷兰语",
+    "pl": "波兰语",
+    "tr": "土耳其语",
+    "uk": "乌克兰语",
+    "sv": "瑞典语",
+    "cs": "捷克语",
+    "da": "丹麦语",
+    "fi": "芬兰语",
+    "el": "希腊语",
+    "he": "希伯来语",
+    "hi": "印地语",
+}
 
 # CavaAlign 支持的 35 种语言代码
 _CAVA_LANGUAGES = {
@@ -135,6 +167,64 @@ def _guess_language(text: str) -> str:
     except Exception:
         pass
     return "en"
+
+
+def _guess_text_language(text: str) -> str:
+    """判断字幕文字语言，返回 ISO 639-1 代码（无法判断时返回空串）。"""
+    text = text or ""
+    if not text.strip():
+        return ""
+    if _contains_kana_or_hangul(text):
+        return "ja" if any(0x3040 <= ord(c) <= 0x30FF for c in text) else "ko"
+    if _contains_han(text):
+        return "zh"
+    try:
+        from langdetect import detect
+
+        code = str(detect(text[:1200])).lower()
+        code = code.split("-")[0].split("_")[0]
+        if code == "zh":
+            return "zh"
+        if code:
+            return code
+    except Exception:
+        pass
+    return ""
+
+
+def _languages_compatible(text_lang: str, audio_lang: str) -> bool:
+    if not text_lang or not audio_lang:
+        return True
+    if text_lang == audio_lang:
+        return True
+    # 粤语和普通话都算中文
+    return text_lang in ("zh", "yue") and audio_lang in ("zh", "yue")
+
+
+def _language_name(code: str) -> str:
+    return _LANG_NAMES.get(code, code or "未知语言")
+
+
+_CYRILLIC_LANGS = {"ru", "uk", "be", "bg", "sr", "ky", "kk", "mk"}
+_CJK_LANGS = {"zh", "yue", "ja", "ko"}
+
+
+def _text_matches_audio_script(text: str, audio_lang: str) -> bool:
+    """按文字书写系统粗判是否可能属于该音频语言，避免短句 langdetect 误判。"""
+    text = text or ""
+    if not text.strip() or not audio_lang:
+        return False
+    if _contains_kana_or_hangul(text):
+        return audio_lang in ("ja", "ko")
+    if _contains_han(text):
+        return audio_lang in ("zh", "yue")
+    if audio_lang in _CJK_LANGS:
+        return False
+    if audio_lang in _CYRILLIC_LANGS:
+        return any("Ѐ" <= ch <= "ӿ" for ch in text)
+    if any("Ѐ" <= ch <= "ӿ" for ch in text):
+        return False
+    return any(ch.isalpha() for ch in text)
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +676,66 @@ class _TinyEngine:
             return None
 
 
+class _LidEngine:
+    """Silero 95 语种音频语言识别（9MB ONNX，仅用于防止语言不匹配时乱对齐）。"""
+
+    def __init__(self):
+        _ensure_model_paths()
+        import numpy as np
+        import onnxruntime as ort
+
+        self.np = np
+        base = _LID_MODEL_DIR
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        self.session = ort.InferenceSession(
+            str(base / "model_fp16.onnx"),
+            so,
+            providers=["CPUExecutionProvider"],
+        )
+        with (base / "labels.json").open(encoding="utf-8") as f:
+            labels = json.load(f)
+        self.codes = [
+            str(item.get("code", "")).lower()
+            if isinstance(item, dict)
+            else ""
+            for item in labels
+        ]
+
+    def classify(self, samples: np.ndarray) -> Optional[dict]:
+        np = self.np
+        try:
+            x = np.asarray(samples, dtype=np.float32)
+            if len(x) < _SAMPLE_RATE // 2:
+                return None
+            logits = self.session.run(None, {"input": x[None]})[0][0]
+            logits = np.asarray(logits, dtype=np.float64)
+            logits = logits - logits.max()
+            probs = np.exp(logits)
+            probs /= probs.sum()
+            scores: Dict[str, float] = {}
+            for code, prob in zip(self.codes, probs):
+                if code:
+                    scores[code] = scores.get(code, 0.0) + float(prob)
+            if not scores:
+                return None
+            ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+            code, conf = ranked[0]
+            second = ranked[1][1] if len(ranked) > 1 else 0.0
+            return {
+                "code": code,
+                "confidence": float(conf),
+                "margin": float(conf - second),
+                "scores": scores,
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("音频语言识别失败：%s", exc)
+            return None
+
+
+_LID_ENGINE: Optional[_LidEngine] = None
 _CAVA_ENGINE: Optional[_CavaEngine] = None
 _TINY_ENGINE: Optional[_TinyEngine] = None
 
@@ -602,6 +752,87 @@ def _get_tiny() -> _TinyEngine:
     if _TINY_ENGINE is None:
         _TINY_ENGINE = _TinyEngine()
     return _TINY_ENGINE
+
+
+def _lid_available() -> bool:
+    return (
+        (_LID_MODEL_DIR / "model_fp16.onnx").is_file()
+        and (_LID_MODEL_DIR / "labels.json").is_file()
+    )
+
+
+def _get_lid() -> _LidEngine:
+    global _LID_ENGINE
+    if _LID_ENGINE is None:
+        _LID_ENGINE = _LidEngine()
+    return _LID_ENGINE
+
+
+def _detect_audio_language(
+    media_path: str, duration_ms: int, cancel=None
+) -> Optional[dict]:
+    """抽取几段音频识别主要语种；置信度低或识别失败返回 None。"""
+    if not _lid_available():
+        return None
+    try:
+        engine = _get_lid()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("加载音频语言识别模型失败：%s", exc)
+        return None
+    total_ms = int(duration_ms or 0)
+    if total_ms <= 0:
+        return None
+    if total_ms <= 15000:
+        starts = [0]
+        win_ms = min(8000, total_ms)
+    else:
+        starts = [
+            max(0, int(total_ms * 0.15) - 2500),
+            max(0, int(total_ms * 0.50) - 2500),
+            max(0, int(total_ms * 0.85) - 2500),
+        ]
+        win_ms = 5000
+    combined: Dict[str, float] = {}
+    weight_sum = 0.0
+    for start in starts:
+        if cancel is not None and cancel():
+            raise RuntimeError("已取消")
+        end = min(total_ms, start + win_ms)
+        if end - start < 1200:
+            continue
+        try:
+            samples = _decode_audio_16k(media_path, start, end, cancel=cancel)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("语言识别解码失败：%s", exc)
+            continue
+        if len(samples) < _SAMPLE_RATE:
+            continue
+        np = _get_engine_numpy()
+        audio = samples.astype(np.float32) / 32768.0
+        # 跳过几乎无声的片段
+        if float(np.sqrt(np.mean(audio * audio))) < 0.003:
+            continue
+        info = engine.classify(audio)
+        if not info:
+            continue
+        # 低置信度片段降低权重，避免纯音乐/音效把结果带偏
+        weight = max(0.05, float(info["confidence"]))
+        if info["confidence"] < 0.35:
+            weight = 0.05
+        for code, prob in info["scores"].items():
+            combined[code] = combined.get(code, 0.0) + prob * weight
+        weight_sum += weight
+    if not combined or weight_sum <= 0:
+        return None
+    ranked = sorted(combined.items(), key=lambda kv: kv[1], reverse=True)
+    total = sum(combined.values()) or 1.0
+    code, value = ranked[0]
+    second = ranked[1][1] if len(ranked) > 1 else 0.0
+    conf = value / total
+    margin = (value - second) / total
+    if conf < 0.5 or margin < 0.2:
+        return None
+    return {"code": code, "confidence": conf, "margin": margin}
 
 
 # ---------------------------------------------------------------------------
@@ -706,6 +937,11 @@ def _accept_proposal(
         and abs(new_end - old_end) < _MIN_CHANGE_MS
     ):
         return False
+    if (
+        abs(new_start - old_start) > _MAX_SHIFT_MS
+        or abs(new_end - old_end) > _MAX_SHIFT_MS
+    ):
+        return False
     old_dur = max(1, old_end - old_start)
     ratio = (new_end - new_start) / old_dur
     if ratio < 0.3 or ratio > 3.0:
@@ -736,7 +972,68 @@ def compute_model_alignment(
         result.message = "对齐模型文件不完整"
         return result
 
-    all_text = " ".join((seg.text or "").strip() for seg in segments[:400])
+    if progress is not None:
+        progress(0, 0, "正在识别音频语言…")
+
+    # 先识别音频语种，避免把中文译文硬对齐到英语/法语语音后时间轴全乱。
+    total_duration_ms = int(duration_ms or 0)
+    if total_duration_ms <= 0:
+        total_duration_ms = max(
+            (int(seg.end_time) for seg in segments), default=0
+        )
+    audio_lang: Optional[dict] = None
+    try:
+        audio_lang = _detect_audio_language(
+            media_path, total_duration_ms, cancel=cancel
+        )
+    except Exception as exc:  # noqa: BLE001
+        if cancel is not None and cancel():
+            result.message = "已取消"
+            return result
+        logger.warning("识别音频语言失败：%s", exc)
+    audio_code = audio_lang["code"] if audio_lang else ""
+
+    # 双语字幕里如果原文和译文顺序颠倒，优先用与音频语言一致的那一列。
+    chosen_texts: List[str] = []
+    for seg in segments:
+        primary = (seg.text or "").strip()
+        alt = (getattr(seg, "translated_text", "") or "").strip()
+        if alt and not primary:
+            primary = alt
+        elif audio_code and primary and alt:
+            primary_lang = _guess_text_language(primary)
+            alt_lang = _guess_text_language(alt)
+            primary_ok = _languages_compatible(primary_lang, audio_code) or (
+                _text_matches_audio_script(primary, audio_code)
+            )
+            alt_ok = _languages_compatible(alt_lang, audio_code) or (
+                _text_matches_audio_script(alt, audio_code)
+            )
+            if not primary_ok and alt_ok:
+                primary = alt
+        chosen_texts.append(primary)
+
+    all_text = " ".join(t for t in chosen_texts[:400] if t)
+    lang_weights: Dict[str, int] = {}
+    for text in chosen_texts[:400]:
+        code = _guess_text_language(text)
+        if code:
+            lang_weights[code] = lang_weights.get(code, 0) + len(text)
+    text_lang = (
+        max(lang_weights.items(), key=lambda kv: kv[1])[0]
+        if lang_weights
+        else _guess_text_language(all_text)
+    )
+    if audio_code and text_lang and not _languages_compatible(
+        text_lang, audio_code
+    ):
+        result.message = (
+            f"检测到字幕语言（{_language_name(text_lang)}）与音频语言"
+            f"（{_language_name(audio_code)}）不一致，无法按文字校正时间轴，"
+            "字幕未做任何修改。翻译字幕请使用原文语言的字幕校正。"
+        )
+        result.processed_count = 0
+        return result
     lang = _guess_language(all_text)
 
     # 按字幕文字选择引擎并切块
@@ -747,9 +1044,8 @@ def compute_model_alignment(
         ("cava", "CavaAlign", 60000),
     ):
         indices = [
-            i for i, seg in enumerate(segments)
-            if (seg.text or "").strip()
-            and _script_engine(seg.text or "", lang) == kind
+            i for i, text in enumerate(chosen_texts)
+            if text and _script_engine(text, lang) == kind
         ]
         if not indices:
             continue
@@ -810,6 +1106,7 @@ def compute_model_alignment(
     total = total_candidates
     processed = 0
     proposals: Dict[int, Tuple[int, int, str, float]] = {}
+    unstable_chunks = 0
     for plan in plans:
         if cancel is not None and cancel():
             result.message = "已取消"
@@ -854,7 +1151,7 @@ def compute_model_alignment(
         np = _get_engine_numpy()
         audio = samples.astype(np.float32) / 32768.0
         texts = [
-            (segments[i].text or "").strip().replace("\r", " ").replace("\n", " ")
+            (chosen_texts[i] or "").strip().replace("\r", " ").replace("\n", " ")
             for i in selected
         ]
 
@@ -924,6 +1221,7 @@ def compute_model_alignment(
             offsets.append(cursor)
             cursor += count
         pos_by_index = {idx: pos for pos, idx in enumerate(selected)}
+        chunk_props: Dict[int, Tuple[int, int, str, float]] = {}
         for idx in core:
             pos = pos_by_index.get(idx)
             if pos is None:
@@ -954,9 +1252,29 @@ def compute_model_alignment(
             if _accept_proposal(
                 old_start, old_end, new_start, new_end, duration_ms
             ):
-                proposals[idx] = (
+                chunk_props[idx] = (
                     new_start, new_end, engine_name, confidence
                 )
+
+        # 同一块里如果出现方向相反的大幅移动，说明这块对齐结果不可靠
+        # （通常是字幕语言与音频不符或音频里有大段非语音），整块放弃。
+        start_shifts = [
+            chunk_props[idx][0] - int(segments[idx].start_time)
+            for idx in core
+            if idx in chunk_props
+        ]
+        has_far_positive = any(s > 1000 for s in start_shifts)
+        has_far_negative = any(s < -1000 for s in start_shifts)
+        unreliable = (
+            len(start_shifts) >= 2 and has_far_positive and has_far_negative
+        ) or (
+            len(start_shifts) >= 3
+            and max(start_shifts) - min(start_shifts) > 2800
+        )
+        if unreliable:
+            unstable_chunks += 1
+        else:
+            proposals.update(chunk_props)
         processed += len(core)
         if progress is not None:
             progress(
@@ -991,6 +1309,11 @@ def compute_model_alignment(
 
     result.changes = changes
     result.processed_count = processed
+    if not changes and unstable_chunks:
+        result.message = (
+            f"模型对齐结果不稳定，已跳过 {unstable_chunks} 个可疑片段，"
+            "未修改字幕时间轴。"
+        )
     if progress is not None:
         progress(total, total, "校正完成")
     return result
