@@ -45,6 +45,10 @@ _MAX_BATCH = 10
 class GoogleTranslator(BaseTranslator):
     """谷歌翻译（免 API Key）"""
 
+    FAILURE_HINT = (
+        "免费翻译接口请求失败，请检查网络连接，或在设置里切换其他免费翻译服务。"
+    )
+
     def __init__(
         self,
         thread_num: int,
@@ -67,6 +71,8 @@ class GoogleTranslator(BaseTranslator):
         self._google_unavailable = False
         self._probe_done = False
         self._bing = None
+        # 允许回退到必应；必应再回退谷歌时设为 False，避免互相调用
+        self._allow_bing_fallback = True
 
     @staticmethod
     def _google_reachable(timeout: float = 2.5) -> bool:
@@ -90,6 +96,16 @@ class GoogleTranslator(BaseTranslator):
         ):
             return True
 
+        # Windows 系统代理（注册表）也要算：requests 会自动走它
+        try:
+            from urllib.request import getproxies_registry
+
+            proxies = getproxies_registry()
+            if any(proxies.get(k) for k in ("http", "https", "all")):
+                return True
+        except Exception:
+            pass
+
         try:
             infos = socket.getaddrinfo(
                 "clients5.google.com", 443, type=socket.SOCK_STREAM
@@ -97,6 +113,11 @@ class GoogleTranslator(BaseTranslator):
         except OSError:
             return False
 
+        # 先试 IPv4：不少环境 IPv6 路由不通，先试 IPv6 会把超时时间耗光，
+        # 后面能连通的 IPv4 根本没机会尝试。
+        infos.sort(
+            key=lambda info: 0 if info[0] == socket.AF_INET else 1
+        )
         deadline = time.monotonic() + timeout
         for family, socktype, proto, _, addr in infos:
             remaining = deadline - time.monotonic()
@@ -162,6 +183,8 @@ class GoogleTranslator(BaseTranslator):
         self, batch: List[SubtitleProcessData]
     ) -> None:
         """谷歌不可达时，用必应补上这批译文。"""
+        if not getattr(self, "_allow_bing_fallback", True):
+            raise RuntimeError("谷歌翻译接口请求失败")
         pending = [
             d for d in batch if not (d.translated_text or "").strip()
         ]
@@ -180,10 +203,16 @@ class GoogleTranslator(BaseTranslator):
                     target_language=self.target_language,
                     update_callback=self.update_callback,
                 )
+                self._bing._allow_google_fallback = False
                 logger.warning("谷歌翻译不可达，已自动切换到必应翻译")
             self._bing._translate_chunk(pending)
+            if not all(
+                (d.translated_text or "").strip() for d in pending
+            ):
+                raise RuntimeError("必应翻译未返回译文")
         except Exception as e:
             logger.error(f"必应回退也失败：{e}")
+            raise
 
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]

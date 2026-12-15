@@ -941,15 +941,15 @@ class SettingInterface(ScrollArea):
         """处理LLM服务切换事件"""
         current_service = LLMServiceEnum(service)
 
-        # 非公益模型只保留「LLM 大模型翻译」，避免用户选到
-        # 还需要额外接口/密钥的翻译服务。
+        # 非公益模型只保留「LLM 大模型翻译」；公益模型只保留
+        # 免 API 的谷歌/微软翻译，避免用户选到需要密钥或额外接口的服务。
         if hasattr(self, "translatorServiceCard"):
             is_public = current_service == LLMServiceEnum.PUBLIC_FREE
-            all_translators = [
-                e.value for e in TranslatorServiceEnum
-            ]
             allowed = (
-                all_translators
+                [
+                    TranslatorServiceEnum.GOOGLE.value,
+                    TranslatorServiceEnum.BING.value,
+                ]
                 if is_public
                 else [TranslatorServiceEnum.OPENAI.value]
             )
@@ -961,7 +961,11 @@ class SettingInterface(ScrollArea):
             target = (
                 current_translator
                 if current_translator in allowed
-                else TranslatorServiceEnum.OPENAI.value
+                else (
+                    TranslatorServiceEnum.GOOGLE.value
+                    if is_public
+                    else TranslatorServiceEnum.OPENAI.value
+                )
             )
             combo.setCurrentText(target)
             combo.blockSignals(False)

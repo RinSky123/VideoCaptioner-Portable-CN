@@ -25,6 +25,8 @@ class BaseTranslator(ABC):
     CHUNK_RETRY_BASE_DELAY = 1.0
     # 失败条目超过这个比例才让整个任务失败；零散漏译保留原文继续
     FATAL_FAIL_RATE = 0.9
+    # 整批失败时附带的排查提示；免费翻译器覆盖成网络/接口提示
+    FAILURE_HINT = "Check your API key and network connection."
 
     def __init__(
         self,
@@ -76,7 +78,10 @@ class BaseTranslator(ABC):
             return ASRData(new_segments)
         except Exception as e:
             logger.error(f"Translation failed: {str(e)}")
-            raise RuntimeError(f"Translation failed: {str(e)}")
+            message = str(e) or type(e).__name__
+            if not message.startswith("Translation failed"):
+                message = f"Translation failed: {message}"
+            raise RuntimeError(message)
 
     def _split_chunks(
         self, translate_data_list: List[SubtitleProcessData]
@@ -118,7 +123,7 @@ class BaseTranslator(ABC):
             if failed_count == total_segments or fail_rate >= self.FATAL_FAIL_RATE:
                 raise RuntimeError(
                     f"Translation failed: {failed_count}/{total_segments} segments failed "
-                    f"({fail_rate:.0%}). Check your API key and network connection."
+                    f"({fail_rate:.0%}). {self.FAILURE_HINT}"
                 )
             logger.warning(
                 "Translation partially failed: %d/%d segments (%.0f%%)",

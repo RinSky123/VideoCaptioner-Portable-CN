@@ -253,7 +253,7 @@ class TaskFactory:
                 TranslatorServiceEnum.BING,
                 TranslatorServiceEnum.GOOGLE,
             ):
-                translator_service = TranslatorServiceEnum.BING
+                translator_service = TranslatorServiceEnum.GOOGLE
             need_optimize = False
             need_reflect = False
         else:

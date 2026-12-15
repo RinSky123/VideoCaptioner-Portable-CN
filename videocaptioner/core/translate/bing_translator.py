@@ -38,6 +38,10 @@ _MAX_BATCH = 10
 class BingTranslator(BaseTranslator):
     """必应翻译（网页接口，免 API Key）"""
 
+    FAILURE_HINT = (
+        "免费翻译接口请求失败，请检查网络连接，或在设置里切换其他免费翻译服务。"
+    )
+
     def __init__(
         self,
         thread_num: int,
@@ -62,6 +66,9 @@ class BingTranslator(BaseTranslator):
         self._request_count = 0
         # 多个线程同时翻译，刷新令牌必须串行
         self._auth_lock = threading.Lock()
+        # 必应接口失败时自动回退到谷歌；谷歌再回退必应时设为 False，避免循环
+        self._allow_google_fallback = True
+        self._google = None
 
         self._init_session()
 
@@ -180,6 +187,38 @@ class BingTranslator(BaseTranslator):
             return [self._request([t], target_lang)[0] for t in texts]
         return [full]
 
+    def _fallback_to_google(self, batch: List[SubtitleProcessData]) -> None:
+        """必应接口失败时，用谷歌翻译补上这批译文。"""
+        if not getattr(self, "_allow_google_fallback", True):
+            raise RuntimeError("必应翻译接口请求失败")
+        pending = [
+            d for d in batch if not (d.translated_text or "").strip()
+        ]
+        if not pending:
+            return
+        try:
+            if self._google is None:
+                from videocaptioner.core.translate.google_translator import (
+                    GoogleTranslator,
+                )
+
+                self._google = GoogleTranslator(
+                    thread_num=1,
+                    batch_num=max(1, len(pending)),
+                    target_language=self.target_language,
+                    timeout=10,
+                    update_callback=self.update_callback,
+                )
+                self._google._allow_bing_fallback = False
+                self._google._probe_done = True
+                logger.warning("必应翻译不可用，已自动切换到谷歌翻译")
+            self._google._translate_chunk(pending)
+            if not all((d.translated_text or "").strip() for d in pending):
+                raise RuntimeError("谷歌翻译未返回译文")
+        except Exception as e:
+            logger.error(f"谷歌回退也失败：{e}")
+            raise
+
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
@@ -191,26 +230,30 @@ class BingTranslator(BaseTranslator):
             batch = pending[start : start + _MAX_BATCH]
             texts = [html.unescape(d.original_text[:5000]) for d in batch]
 
-            for attempt in (1, 2):
-                try:
-                    auth = self._auth_snapshot(increment=True)
-                    translated = self._request(texts, target_lang, auth=auth)
-                    if len(translated) != len(batch):
-                        raise RuntimeError(
-                            f"必应返回条数不匹配：期望 {len(batch)}，实际 {len(translated)}"
-                        )
-                    for data, text in zip(batch, translated):
-                        data.translated_text = text
-                    break
-                except Exception as e:
-                    if attempt == 1:
-                        logger.warning(f"Bing translation retry after: {e}")
-                        with self._auth_lock:
-                            self._request_count = 0
-                        self._refresh_token()
-                    else:
-                        logger.error(f"Bing translation failed: {e}")
-                        raise
+            try:
+                for attempt in (1, 2):
+                    try:
+                        auth = self._auth_snapshot(increment=True)
+                        translated = self._request(texts, target_lang, auth=auth)
+                        if len(translated) != len(batch):
+                            raise RuntimeError(
+                                f"必应返回条数不匹配：期望 {len(batch)}，实际 {len(translated)}"
+                            )
+                        for data, text in zip(batch, translated):
+                            data.translated_text = text
+                        break
+                    except Exception as e:
+                        if attempt == 1:
+                            logger.warning(f"Bing translation retry after: {e}")
+                            with self._auth_lock:
+                                self._request_count = 0
+                            self._refresh_token()
+                        else:
+                            logger.error(f"Bing translation failed: {e}")
+                            raise
+            except Exception as exc:
+                logger.warning(f"必应翻译失败，尝试改用谷歌翻译：{exc}")
+                self._fallback_to_google(batch)
 
         return subtitle_chunk
 

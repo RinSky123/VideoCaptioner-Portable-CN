@@ -7188,19 +7188,30 @@ class QuickTranslateThread(QThread):
             if self.source_key == "llm":
                 credentials = _llm_credentials()
                 if credentials is None:
-                    raise RuntimeError(
-                        "当前没有配置可用的大模型（公益模型不含大模型）"
+                    from videocaptioner.core.entities import LLMServiceEnum
+
+                    if cfg.llm_service.value == LLMServiceEnum.PUBLIC_FREE:
+                        translator = TranslatorFactory.create_translator(
+                            TranslatorType.GOOGLE,
+                            thread_num=1,
+                            batch_num=1,
+                            target_language=self.target_language,
+                        )
+                    else:
+                        raise RuntimeError(
+                            "当前没有配置可用的大模型（公益模型不含大模型）"
+                        )
+                else:
+                    base, key, model = credentials
+                    os.environ["OPENAI_BASE_URL"] = base
+                    os.environ["OPENAI_API_KEY"] = key
+                    translator = TranslatorFactory.create_translator(
+                        TranslatorType.OPENAI,
+                        thread_num=1,
+                        batch_num=1,
+                        target_language=self.target_language,
+                        model=model,
                     )
-                base, key, model = credentials
-                os.environ["OPENAI_BASE_URL"] = base
-                os.environ["OPENAI_API_KEY"] = key
-                translator = TranslatorFactory.create_translator(
-                    TranslatorType.OPENAI,
-                    thread_num=1,
-                    batch_num=1,
-                    target_language=self.target_language,
-                    model=model,
-                )
             elif self.source_key == "google":
                 translator = TranslatorFactory.create_translator(
                     TranslatorType.GOOGLE,
@@ -7250,15 +7261,28 @@ class QuickTranslateDialog(QDialog):
 
         row = QHBoxLayout()
         self.translator_combo = ComboBox(self)
-        self.translator_combo.addItems(
-            [self.tr("微软翻译"), self.tr("谷歌翻译"), self.tr("大模型")]
+        from videocaptioner.core.entities import LLMServiceEnum
+
+        is_public = cfg.llm_service.value == LLMServiceEnum.PUBLIC_FREE
+        if is_public:
+            # 公益模型没有大模型密钥，只提供免 API 的免费翻译
+            items = [(self.tr("谷歌翻译"), "google"), (self.tr("微软翻译"), "bing")]
+            default_source = "google"
+        else:
+            items = [
+                (self.tr("微软翻译"), "bing"),
+                (self.tr("谷歌翻译"), "google"),
+                (self.tr("大模型"), "llm"),
+            ]
+            default_source = "bing"
+        self.translator_combo.addItems([label for label, _ in items])
+        self.translator_data = [key for _, key in items]
+        saved_source = str(cfg.inspector_translator.value or default_source)
+        if saved_source not in self.translator_data:
+            saved_source = default_source
+        self.translator_combo.setCurrentIndex(
+            self.translator_data.index(saved_source)
         )
-        self.translator_data = ["bing", "google", "llm"]
-        saved_source = str(cfg.inspector_translator.value or "bing")
-        if saved_source in self.translator_data:
-            self.translator_combo.setCurrentIndex(
-                self.translator_data.index(saved_source)
-            )
         row.addWidget(self.translator_combo)
 
         self.language_combo = ComboBox(self)
