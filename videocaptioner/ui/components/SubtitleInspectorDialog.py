@@ -104,6 +104,10 @@ from videocaptioner.config import CACHE_PATH
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import SubtitleLayoutEnum
 from videocaptioner.core.subtitle.subtitle_extractor import ffmpeg_path
+from videocaptioner.core.utils.silence_refine import (
+    align_segments_to_speech,
+    speech_ranges_from_peaks,
+)
 from videocaptioner.core.utils.text_utils import count_words
 from videocaptioner.core.utils.video_utils import (
     get_media_duration_ms,
@@ -3211,6 +3215,7 @@ class SubtitleInspectorPage(QWidget):
         self._ass_reload_timer.setInterval(260)
         self._ass_reload_timer.timeout.connect(self._rebuild_preview_ass)
         self._scrubbing = False
+        self._scrub_preview_enabled = True
         self._scrub_was_playing = False
         self._scrub_target_ms = 0
         self._last_scrub_time = 0.0
@@ -3538,6 +3543,18 @@ class SubtitleInspectorPage(QWidget):
         self.path_label.setMinimumWidth(0)
         top.addWidget(self.path_label)
         top.addStretch(1)
+
+        self.align_button = PushButton(
+            self.tr("校正时间轴"), self, icon=FIF.ALIGNMENT
+        )
+        self.align_button.setToolTip(
+            self.tr(
+                "根据音频里的真实语音位置，自动把往前或往后跑偏的字幕"
+                "校正回正确位置（可用 Ctrl+Z 撤回）"
+            )
+        )
+        self.align_button.clicked.connect(self.auto_align_timeline)
+        top.addWidget(self.align_button)
 
         self.restore_button = PushButton(
             self.tr("恢复初始状态"), self, icon=FIF.HISTORY
@@ -3869,6 +3886,24 @@ class SubtitleInspectorPage(QWidget):
             self._on_fixed_playhead_changed
         )
         bottom.addWidget(self.fixed_playhead_check)
+
+        bottom.addSpacing(16)
+        self.drag_preview_check = CheckBox(self.tr("拖动实时预览"), self)
+        self.drag_preview_check.setToolTip(
+            self.tr(
+                "勾选：拖动时间轴时实时预览画面和声音；"
+                "取消：拖动时只移动播放头，松手后再定位，拖动更流畅"
+            )
+        )
+        try:
+            drag_preview = bool(cfg.inspector_drag_preview.value)
+        except Exception:
+            drag_preview = True
+        self.drag_preview_check.setChecked(drag_preview)
+        self.drag_preview_check.toggled.connect(
+            self._on_drag_preview_changed
+        )
+        bottom.addWidget(self.drag_preview_check)
 
         bottom.addSpacing(16)
         bottom.addWidget(CaptionLabel(self.tr("波形"), self))
@@ -5132,10 +5167,7 @@ class SubtitleInspectorPage(QWidget):
         if self._reverse_playing:
             self._stop_reverse_playback(seek=False)
         self._scrubbing = True
-        try:
-            self.video.vlc_player.set_poll_paused(True)
-        except Exception:
-            pass
+        self._scrub_preview_enabled = self._drag_preview_enabled()
         self._scrub_was_playing = self._play_state
         self._last_scrub_time = 0.0
         self._last_scrub_move = time.monotonic()
@@ -5149,6 +5181,26 @@ class SubtitleInspectorPage(QWidget):
         self._last_scrub_frame_time = 0.0
         if not self._video_primed:
             self._prime_video()
+        if not self._scrub_preview_enabled:
+            # 拖动实时预览关闭：拖动期间只暂停，不逐帧 seek、不出试听声，
+            # 波形/播放头照常跟手；松手后一次性定位到目标位置。
+            self._scrub_mute_before = True
+            try:
+                self._set_vlc_paused(True)
+            except Exception:
+                pass
+            self._play_state = False
+            self._scrub_paused = True
+            self._vlc_position_ms = self._scrub_target_ms
+            self._vlc_time = time.monotonic()
+            self.waveform.set_position(self._scrub_target_ms)
+            self.positionChanged.emit(self._scrub_target_ms)
+            self._update_overlay(self._scrub_target_ms)
+            return
+        try:
+            self.video.vlc_player.set_poll_paused(True)
+        except Exception:
+            pass
         # mpv 静音暂停，画面由单独 seek 跟随；声音走预解码 PCM。
         try:
             self._scrub_mute_before = bool(
@@ -5243,10 +5295,14 @@ class SubtitleInspectorPage(QWidget):
         self._update_overlay(self._scrub_target_ms)
         self._scrub_audio_pending = False
         self._scrub_audio_timer.stop()
+        prev_ms = getattr(self, "_scrub_prev_ms", self._scrub_target_ms)
+        self._scrub_prev_ms = self._scrub_target_ms
+        if not getattr(self, "_scrub_preview_enabled", True):
+            # 实时预览关闭：拖动中不 seek 视频也不出声，松手再定位。
+            return
         # 拖到哪就放哪：预先解码的 PCM 从鼠标所在位置起播，
         # 往后拖正常播放，往回拖这一段倒放；鼠标一停就没有新片段。
-        reverse = self._scrub_target_ms < getattr(self, "_scrub_prev_ms", self._scrub_target_ms)
-        self._scrub_prev_ms = self._scrub_target_ms
+        reverse = self._scrub_target_ms < prev_ms
         try:
             # 不再每个鼠标事件都重启 QAudioOutput，只替换待播片段。
             self._scrub_audio_engine.set_position(
@@ -5549,6 +5605,18 @@ class SubtitleInspectorPage(QWidget):
     def _on_fixed_playhead_changed(self, checked: bool):
         cfg.set(cfg.inspector_fixed_playhead, bool(checked))
         self.waveform.set_fixed_playhead(bool(checked))
+
+    def _drag_preview_enabled(self) -> bool:
+        check = getattr(self, "drag_preview_check", None)
+        if check is not None:
+            return bool(check.isChecked())
+        try:
+            return bool(cfg.inspector_drag_preview.value)
+        except Exception:
+            return True
+
+    def _on_drag_preview_changed(self, checked: bool):
+        cfg.set(cfg.inspector_drag_preview, bool(checked))
 
     def _on_script_cursor(self):
         if self._syncing:
@@ -6352,6 +6420,124 @@ class SubtitleInspectorPage(QWidget):
             parent=self,
             position=InfoBarPosition.BOTTOM,
         )
+
+    def auto_align_timeline(self):
+        """自动校正时间轴：把往前/往后跑偏的字幕对齐回真实语音位置。"""
+        self._apply_script_edits()
+        if not self.segments:
+            InfoBar.info(
+                self.tr("没有字幕"),
+                self.tr("请先导入字幕文件，再校正时间轴。"),
+                duration=2500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        if not self.video_path:
+            InfoBar.warning(
+                self.tr("没有视频或音频"),
+                self.tr("请先导入对应的视频或音频，才能分析语音位置。"),
+                duration=3500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        if not self._peaks:
+            InfoBar.info(
+                self.tr("波形尚未就绪"),
+                self.tr("音频波形还在分析中，请稍等片刻再点一次。"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        try:
+            speech_ranges = speech_ranges_from_peaks(
+                self._peaks,
+                self._bucket_ms,
+                duration_ms=self.waveform._duration_ms,
+                min_silence_ms=300,
+            )
+        except Exception as e:
+            InfoBar.warning(
+                self.tr("无法分析语音位置"),
+                str(e),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        if not speech_ranges:
+            InfoBar.warning(
+                self.tr("未检测到明显语音边界"),
+                self.tr(
+                    "音频背景音较连续或波形还未加载完成，无法判断语音位置，"
+                    "字幕保持不变。"
+                ),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        before_state = self._state_json()
+        self._last_history_time = 0
+        self._snapshot()
+        try:
+            changed = align_segments_to_speech(self.segments, speech_ranges)
+        except Exception as e:
+            changed = 0
+            self._restore_state_json(before_state)
+            InfoBar.warning(
+                self.tr("校正失败"),
+                str(e),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+        if changed <= 0:
+            if self._history and self._history[-1] == before_state:
+                self._history.pop()
+            self._last_history_time = 0
+            InfoBar.info(
+                self.tr("时间轴无需校正"),
+                self.tr("所有字幕都已经对齐到语音位置，没有做任何修改。"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        self._rebuild_all()
+        if self.segments:
+            self.select_row(
+                min(self.current_row, len(self.segments) - 1), seek=False
+            )
+        self._mark_dirty()
+        InfoBar.success(
+            self.tr("时间轴已校正"),
+            self.tr(
+                "已修正 {0} 条偏移字幕，其余字幕保持不变；Ctrl+Z 可撤回。"
+            ).format(changed),
+            duration=3500,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _restore_state_json(self, state_json: str):
+        try:
+            state = json.loads(state_json)
+        except Exception:
+            return
+        restored = [
+            ASRDataSeg(
+                text=text,
+                start_time=start,
+                end_time=end,
+                translated_text=translated,
+            )
+            for text, translated, start, end in state
+        ]
+        self.segments[:] = restored
+        self.asr_data.segments = self.segments
 
     def save_subtitle_as(self):
         """另存为：复制一份到新位置，当前仍然编辑原文件。"""

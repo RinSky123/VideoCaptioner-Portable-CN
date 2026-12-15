@@ -14,7 +14,6 @@ from typing import Callable, List, Optional, Tuple
 from videocaptioner.core.subtitle.subtitle_extractor import ffmpeg_path
 from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
-from videocaptioner.core.utils.silence_refine import _get_silences
 
 from .asr_data import ASRData, ASRDataSeg
 
@@ -176,6 +175,9 @@ def fill_gaps(
         return asr_data
 
     try:
+        # 延迟导入，避免 silence_refine -> asr_data -> asr.__init__ 的循环导入
+        from videocaptioner.core.utils.silence_refine import _get_silences
+
         silences = _get_silences(audio_path, 300, -30, cancel_token, 0)
     except CancelledError:
         raise

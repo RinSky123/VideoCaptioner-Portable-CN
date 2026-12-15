@@ -263,6 +263,10 @@ class Config(QConfig):
     inspector_fixed_playhead = ConfigItem(
         "Subtitle", "InspectorFixedPlayhead", True, BoolValidator()
     )
+    # 时间轴拖动时是否实时预览画面/声音（关闭后拖动更流畅，松手再定位）
+    inspector_drag_preview = ConfigItem(
+        "Subtitle", "InspectorDragPreview", True, BoolValidator()
+    )
     # 视频渲染：gpu = libmpv OpenGL（默认）；sw = 软件渲染回退
     video_render_mode = OptionsConfigItem(
         "Video",

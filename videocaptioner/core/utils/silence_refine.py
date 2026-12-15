@@ -568,3 +568,277 @@ def refine_timestamps_with_silence(
         len(asr_data.segments), len(refined), changed,
     )
     return ASRData(refined)
+
+
+# ---------------------------------------------------------------------------
+# 精准检查字幕：用已解码的波形峰值校正偏移时间轴
+# ---------------------------------------------------------------------------
+
+
+def speech_ranges_from_peaks(
+    peaks: List[float],
+    bucket_ms: int,
+    duration_ms: int = 0,
+    min_silence_ms: int = 300,
+    min_speech_ms: int = MIN_SPEECH_MS,
+) -> List[Tuple[int, int]]:
+    """从波形峰值检测真实语音区间（静音区间取反）。
+
+    与 ``_detect_silences_by_energy`` 同一套自适应阈值：取 20% 分位当
+    噪声底、90% 分位当人声电平，中间 35% 处当阈值；连续背景音乐/噪声
+    会抬高噪声底，对比不足时返回空列表，调用方据此不做任何修改。
+    """
+    if not peaks or bucket_ms <= 0 or len(peaks) < 10:
+        return []
+    levels = [
+        20.0 * math.log10(max(0.0, float(peak)) + 1e-6) for peak in peaks
+    ]
+    ordered = sorted(levels)
+    noise_floor = ordered[int(len(ordered) * 0.20)]
+    speech_level = ordered[int(len(ordered) * 0.90)]
+    if speech_level - noise_floor < 8:
+        return []
+    threshold = noise_floor + (speech_level - noise_floor) * 0.35
+    silent = [level < threshold for level in levels]
+
+    # 太短的非静音（碰撞、口水音）并回静音，避免把一句话切碎
+    min_speech_windows = max(1, int(math.ceil(min_speech_ms / bucket_ms)))
+    index = 0
+    total = len(silent)
+    while index < total:
+        if silent[index]:
+            index += 1
+            continue
+        start = index
+        while index < total and not silent[index]:
+            index += 1
+        if index - start < min_speech_windows:
+            for pos in range(start, index):
+                silent[pos] = True
+
+    min_silence_windows = max(1, int(math.ceil(min_silence_ms / bucket_ms)))
+    silences: List[Tuple[int, int]] = []
+    index = 0
+    while index < total:
+        if not silent[index]:
+            index += 1
+            continue
+        start = index
+        while index < total and silent[index]:
+            index += 1
+        if index - start >= min_silence_windows:
+            silences.append((start * bucket_ms, index * bucket_ms))
+
+    total_ms = total * int(bucket_ms)
+    if duration_ms and duration_ms > 0:
+        total_ms = min(total_ms, int(duration_ms))
+
+    speech: List[Tuple[int, int]] = []
+    cursor = 0
+    for silence_start, silence_end in silences:
+        if silence_start > cursor:
+            speech.append((cursor, min(silence_start, total_ms)))
+        cursor = max(cursor, silence_end)
+        if cursor >= total_ms:
+            break
+    if cursor < total_ms:
+        speech.append((cursor, total_ms))
+    return [
+        (start, end)
+        for start, end in speech
+        if end - start >= min(MIN_SPEECH_MS, min_speech_ms)
+    ]
+
+
+def _range_containing(
+    position: int, ranges: List[Tuple[int, int]]
+) -> Optional[Tuple[int, int]]:
+    for start, end in ranges:
+        if start <= position <= end:
+            return start, end
+    return None
+
+
+def _find_nearest_speech_range(
+    start: int,
+    end: int,
+    ranges: List[Tuple[int, int]],
+    max_shift_ms: int,
+) -> Optional[Tuple[int, int]]:
+    """给整段落在静音里的字幕找附近最匹配的语音段。"""
+    duration = end - start
+    best: Optional[Tuple[int, int]] = None
+    best_score: Optional[float] = None
+    for range_start, range_end in ranges:
+        if range_end <= start:
+            gap = start - range_end
+        elif range_start >= end:
+            gap = range_start - end
+        else:
+            gap = 0
+        if gap > max_shift_ms:
+            continue
+        range_duration = range_end - range_start
+        # 时长差太多的语音段不匹配，避免把短句塞进一整段连续对白
+        if range_duration < max(MIN_SPEECH_MS, int(duration * 0.35)):
+            continue
+        if range_duration > duration * 2.5 + 800:
+            continue
+        score = gap + abs(range_duration - duration) * 0.5
+        if best_score is None or score < best_score:
+            best_score = score
+            best = (range_start, range_end)
+    return best
+
+
+def _fit_segment_to_range(
+    duration: int, target: Tuple[int, int]
+) -> Tuple[int, int]:
+    range_start, range_end = target
+    range_duration = range_end - range_start
+    if range_duration > duration * 1.35:
+        return range_start, range_start + duration
+    return range_start, range_end
+
+
+def align_segments_to_speech(
+    segments: List[ASRDataSeg],
+    speech_ranges: List[Tuple[int, int]],
+    max_shift_ms: int = 3000,
+) -> int:
+    """把往前/往后跑偏的字幕校正回语音位置。
+
+    只做有把握的修改：
+    1. 整条基本落在静音里的字幕，移动到附近时长最接近的语音段；
+    2. 起点/终点落在静音里的字幕，把边界吸附到说话的起止点；
+    3. 吸附后明显变短时，在同一条语音段内按原时长补回另一端。
+
+    其余字幕保持不动；修改过的字幕会限制在相邻字幕之间不重叠。
+    返回被修改的条数。
+    """
+    if not segments:
+        return 0
+    ranges = sorted(
+        (int(start), int(end))
+        for start, end in speech_ranges
+        if int(end) - int(start) >= MIN_SPEECH_MS
+    )
+    if not ranges:
+        return 0
+    max_shift_ms = max(200, int(max_shift_ms))
+    originals = [
+        (int(seg.start_time), int(seg.end_time)) for seg in segments
+    ]
+    changed = [False] * len(segments)
+
+    for idx, seg in enumerate(segments):
+        start, end = originals[idx]
+        if end <= start:
+            continue
+        duration = end - start
+        overlap_ms = 0
+        for range_start, range_end in ranges:
+            if range_end <= start:
+                continue
+            if range_start >= end:
+                break
+            overlap = min(end, range_end) - max(start, range_start)
+            if overlap > 0:
+                overlap_ms += overlap
+
+        # 1) 整条基本在静音里：移动到附近最匹配的语音段
+        if overlap_ms < max(120, int(duration * 0.25)):
+            target = _find_nearest_speech_range(
+                start, end, ranges, max_shift_ms
+            )
+            if target is None:
+                continue
+            new_start, new_end = _fit_segment_to_range(duration, target)
+            if abs(new_start - start) <= 30 and abs(new_end - end) <= 30:
+                continue
+            if new_end - new_start < min(MIN_SPEECH_MS, duration):
+                continue
+            seg.start_time, seg.end_time = new_start, new_end
+            changed[idx] = True
+            continue
+
+        new_start, new_end = start, end
+        snapped_start = False
+        snapped_end = False
+        min_piece = min(MIN_SPEECH_MS, max(60, duration // 4))
+
+        # 起点在静音里：吸附到后面那段语音的起点
+        if _range_containing(start, ranges) is None:
+            for range_start, range_end in ranges:
+                if range_end <= start:
+                    continue
+                if (
+                    start < range_start
+                    and range_start - start <= max_shift_ms
+                    and range_start < end - min_piece
+                ):
+                    new_start = range_start
+                    snapped_start = True
+                break
+
+        # 终点在静音里：吸附到前面那段语音的终点
+        if _range_containing(end, ranges) is None:
+            last_end = None
+            for range_start, range_end in ranges:
+                if range_start >= end:
+                    break
+                last_end = range_end
+            if (
+                last_end is not None
+                and end - last_end <= max_shift_ms
+                and last_end > new_start + min_piece
+            ):
+                new_end = last_end
+                snapped_end = True
+
+        if not snapped_start and not snapped_end:
+            continue
+
+        # 吸附后明显变短：在同一条语音段内按原时长补回另一端
+        if new_end - new_start < int(duration * 0.65):
+            if snapped_start:
+                target = _range_containing(new_start, ranges)
+                if target is not None and target[0] == new_start:
+                    new_end = max(new_end, min(target[1], new_start + duration))
+            if snapped_end:
+                target = _range_containing(new_end, ranges)
+                if target is not None and target[1] == new_end:
+                    new_start = min(
+                        new_start, max(target[0], new_end - duration)
+                    )
+
+        if new_end - new_start < min(MIN_SPEECH_MS, duration):
+            continue
+        if new_start == start and new_end == end:
+            continue
+        seg.start_time, seg.end_time = new_start, new_end
+        changed[idx] = True
+
+    # 修改过的字幕不要和相邻字幕重叠；夹完太短就还原
+    resolved = 0
+    for idx, seg in enumerate(segments):
+        if not changed[idx]:
+            continue
+        original_start, original_end = originals[idx]
+        new_start, new_end = seg.start_time, seg.end_time
+        if idx > 0 and new_start < segments[idx - 1].end_time:
+            new_start = segments[idx - 1].end_time
+        if idx + 1 < len(segments) and new_end > segments[idx + 1].start_time:
+            new_end = segments[idx + 1].start_time
+        min_length = max(
+            60, min(MIN_SPEECH_MS, (original_end - original_start) // 2)
+        )
+        if new_end - new_start < min_length:
+            seg.start_time, seg.end_time = original_start, original_end
+            continue
+        seg.start_time, seg.end_time = new_start, new_end
+        resolved += 1
+
+    if resolved:
+        logger.info("自动校正时间轴：修正 %d 条偏移字幕", resolved)
+    return resolved
