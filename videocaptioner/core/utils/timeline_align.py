@@ -931,13 +931,13 @@ def _accept_proposal(
     new_start = max(0, new_start)
     new_end = max(0, new_end)
     old_dur = max(1, old_end - old_start)
-    min_new_dur = 80 if old_dur < 1000 else 100
-    if new_end - new_start < min_new_dur:
+    new_dur = max(0, new_end - new_start)
+    if new_dur < 40:
         return False
     # 短字幕的容差调小，否则几十毫秒的偏差会被直接忽略，
     # 看起来就像 0.x 秒的字幕没有校正。
     if old_dur < 1200:
-        min_change = max(40, min(120, int(old_dur * 0.1)))
+        min_change = max(30, min(120, int(old_dur * 0.1)))
     else:
         min_change = _MIN_CHANGE_MS
     if (
@@ -950,11 +950,14 @@ def _accept_proposal(
         or abs(new_end - old_end) > _MAX_SHIFT_MS
     ):
         return False
-    ratio = (new_end - new_start) / old_dur
-    if old_dur < 1000:
-        if ratio < 0.25 or ratio > 4.0:
+    ratio = new_dur / old_dur
+    if old_dur < 1200:
+        # 转录给短字幕的时间经常被严重压缩（例如只给了 60~100ms，
+        # 实际语音有 1~2 秒），也可能把很短的字幕时间拉得很长；
+        # 短字幕只要模型给出 40ms~5s 的明确跨度就采用，不再按原倍率拦截。
+        if new_dur > 5000:
             return False
-    elif ratio < 0.3 or ratio > 3.0:
+    elif ratio > 6.0:
         return False
     return True
 
@@ -1266,20 +1269,21 @@ def compute_model_alignment(
                     new_start, new_end, engine_name, confidence
                 )
 
-        # 同一块里如果出现方向相反的大幅移动，说明这块对齐结果不可靠
+        # 同一块里如果大量字幕出现方向相反的大幅移动，说明这块对齐结果不可靠
         # （通常是字幕语言与音频不符或音频里有大段非语音），整块放弃。
+        # 只有少数几条大幅修正时可能是转录本身把短字幕放错了位置，应保留。
         start_shifts = [
             chunk_props[idx][0] - int(segments[idx].start_time)
             for idx in core
             if idx in chunk_props
         ]
-        has_far_positive = any(s > 1000 for s in start_shifts)
-        has_far_negative = any(s < -1000 for s in start_shifts)
+        large_shifts = [s for s in start_shifts if abs(s) > 1000]
         unreliable = (
-            len(start_shifts) >= 2 and has_far_positive and has_far_negative
-        ) or (
-            len(start_shifts) >= 3
-            and max(start_shifts) - min(start_shifts) > 2800
+            len(start_shifts) >= 4
+            and len(large_shifts) >= 3
+            and len(large_shifts) * 2 >= len(start_shifts)
+            and any(s > 1000 for s in large_shifts)
+            and any(s < -1000 for s in large_shifts)
         )
         if unreliable:
             unstable_chunks += 1
@@ -1307,10 +1311,10 @@ def compute_model_alignment(
             ns = times[idx - 1][1]
         if idx + 1 < len(times) and ne > times[idx + 1][0]:
             ne = times[idx + 1][0]
-        # 短字幕校正后时长可能明显变短（例如原来 0.8 秒实际只有 0.3 秒），
-        # 这里只防止被相邻字幕挤成一条极短残片，不再按原时长的一半强行回退。
+        # 短字幕校正后时长可能明显变短（例如原来 0.5 秒实际语音只有 0.06 秒），
+        # 这里只防止被相邻字幕挤成极短残片，不能因为原时长较长就回退模型结果。
         old_dur = max(1, orig_e - orig_s)
-        min_len = max(60, min(100, int(old_dur * 0.25)))
+        min_len = max(30, min(60, int(old_dur * 0.1)))
         if ne - ns < min_len:
             times[idx] = (orig_s, orig_e)
             continue
