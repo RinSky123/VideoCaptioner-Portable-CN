@@ -300,6 +300,7 @@ class _RunThread(QThread):
                 info=job.get("info"),
                 progress=self.progress.emit,
                 cancel_token=self.token,
+                audio_channels=job.get("audio_channels"),
             )
             if not paths and errors:
                 raise RuntimeError("；".join(errors))
@@ -602,6 +603,8 @@ class TranscodeInterface(QWidget):
         # 音频轨序号 -> 要保留的声道下标；没有记录表示原样保留全部声道
         self.audio_channel_selection: dict = {}
         self.audio_channel_buttons: dict = {}
+        self.extract_channel_selection: dict = {}
+        self.extract_channel_buttons: dict = {}
         # 每个视频文件独立保存轨道勾选、声道和硬字幕设置
         self.video_states: dict = {}
         self._video_probe_queue = []
@@ -1065,7 +1068,7 @@ class TranscodeInterface(QWidget):
         self.extract_table = _make_track_table(
             [self.tr("提取"), self.tr("音轨"), self.tr("语言"), self.tr("编码"),
              self.tr("声道")],
-            [50, 70, 180, 100, 80],
+            [50, 70, 180, 100, 130],
         )
         self.extract_table.setMaximumHeight(16777215)
         layout.addWidget(self.extract_table, 1)
@@ -1601,6 +1604,10 @@ class TranscodeInterface(QWidget):
             return
 
         path = files[0]
+        if mode == "extract" and self._probe_paths.get(mode) != path:
+            # 换文件后旧的声道映射不再适用
+            self.extract_channel_selection = {}
+            self.extract_channel_buttons = {}
         self._probe_paths[mode] = path
         self.probe_thread = _ProbeThread(path)
         self.probe_thread.done.connect(
@@ -1707,8 +1714,10 @@ class TranscodeInterface(QWidget):
         rows = plan.get("rows") or []
         return len(rows) == total and all(row == [2] for row in rows)
 
-    def _channel_summary(self, ordinal: int, total: int) -> str:
-        plan = self.audio_channel_selection.get(ordinal)
+    def _channel_summary_for(
+        self, selection: dict, ordinal: int, total: int
+    ) -> str:
+        plan = selection.get(ordinal)
         if not plan or self._plan_is_default(plan, total):
             return self.tr("全部（{0} 声道）").format(total) if total else self.tr("全部")
         if self._plan_is_all_center(plan, total):
@@ -1725,6 +1734,11 @@ class TranscodeInterface(QWidget):
         label = {"keep": self.tr("原样"), "stereo": self.tr("立体声"),
                  "5.1": "5.1"}.get(fmt, fmt)
         return self.tr("{0}（自定义）").format(label)
+
+    def _channel_summary(self, ordinal: int, total: int) -> str:
+        return self._channel_summary_for(
+            self.audio_channel_selection, ordinal, total
+        )
 
     def _plan_tooltip(self, plan: dict, total: int) -> str:
         if self._plan_is_all_center(plan, total):
@@ -1861,20 +1875,71 @@ class TranscodeInterface(QWidget):
 
     def _fill_extract_table(self, info: MediaInfo):
         streams = info.audio_streams
-        self.extract_table.setRowCount(len(streams))
-        for row, stream in enumerate(streams):
-            self.extract_table.setItem(row, 0, _checkable_item(True))
-            self.extract_table.setItem(row, 1, QTableWidgetItem(f"{row + 1}"))
-            lang_item = QTableWidgetItem(stream.language_display)
-            lang_item.setToolTip(stream.language_display)
-            self.extract_table.setItem(row, 2, lang_item)
-            self.extract_table.setItem(row, 3, QTableWidgetItem(stream.codec or "-"))
-            self.extract_table.setItem(
-                row, 4,
-                QTableWidgetItem(str(stream.channels) if stream.channels else "-"),
+        self.extract_channel_buttons = {}
+        self.extract_table.blockSignals(True)
+        try:
+            self.extract_table.setRowCount(len(streams))
+            for row, stream in enumerate(streams):
+                self.extract_table.setItem(row, 0, _checkable_item(True))
+                self.extract_table.setItem(row, 1, QTableWidgetItem(f"{row + 1}"))
+                lang_item = QTableWidgetItem(stream.language_display)
+                lang_item.setToolTip(stream.language_display)
+                self.extract_table.setItem(row, 2, lang_item)
+                self.extract_table.setItem(row, 3, QTableWidgetItem(stream.codec or "-"))
+                button = PushButton(
+                    self._channel_summary_for(
+                        self.extract_channel_selection,
+                        stream.ordinal,
+                        stream.channels,
+                    ),
+                    self.extract_table,
+                )
+                button.setFixedWidth(120)
+                button.setToolTip(
+                    self.tr("选择这条音轨要保留哪些声道（可单选或多选）")
+                )
+
+                def _open_extract_channels(
+                    checked=False, o=stream.ordinal, n=stream.channels
+                ):
+                    self._choose_extract_channels(o, n)
+
+                button.clicked.connect(_open_extract_channels)
+                self.extract_table.setCellWidget(row, 4, button)
+                self.extract_channel_buttons[stream.ordinal] = button
+            if not streams:
+                self.extract_table.setRowCount(0)
+        finally:
+            self.extract_table.blockSignals(False)
+
+    def _refresh_extract_channel_button(self, ordinal: int, total: int):
+        button = self.extract_channel_buttons.get(ordinal)
+        plan = self.extract_channel_selection.get(ordinal)
+        if button is None:
+            return
+        button.setText(
+            self._channel_summary_for(
+                self.extract_channel_selection, ordinal, total
             )
-        if not streams:
-            self.extract_table.setRowCount(0)
+        )
+        if plan and not self._plan_is_default(plan, total):
+            button.setToolTip(self._plan_tooltip(plan, total))
+        else:
+            button.setToolTip(
+                self.tr("选择这条音轨要保留哪些声道（可单选或多选）")
+            )
+
+    def _choose_extract_channels(self, ordinal: int, total: int):
+        plan = self.extract_channel_selection.get(ordinal)
+        dialog = AudioChannelDialog(total, plan, ordinal, self)
+        if not dialog.exec():
+            return
+        plan = dialog.channel_plan()
+        if self._plan_is_default(plan, total):
+            self.extract_channel_selection.pop(ordinal, None)
+        else:
+            self.extract_channel_selection[ordinal] = plan
+        self._refresh_extract_channel_button(ordinal, total)
 
     # ------------------------------------------------------------ 任务
     def _build_jobs(self) -> list:
@@ -2040,10 +2105,16 @@ class TranscodeInterface(QWidget):
         if not rows:
             self._warn(self.tr("请至少勾选一条音轨"))
             return []
+        extract_channels = {
+            ordinal: (dict(plan) if isinstance(plan, dict) else list(plan))
+            for ordinal, plan in self.extract_channel_selection.items()
+            if plan
+        }
         return [{
             "kind": "extract", "src": files[0], "ordinals": rows,
             "ext": self.extract_format.currentData(),
             "bitrate": self.extract_bitrate.currentText(), "info": info,
+            "audio_channels": extract_channels,
         }]
 
     def _start(self):

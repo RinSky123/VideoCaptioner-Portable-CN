@@ -1352,6 +1352,7 @@ def transcode_audio(
     info: Optional[MediaInfo] = None,
     progress: Optional[Callable[[int, str], None]] = None,
     cancel_token: Optional[CancelToken] = None,
+    audio_channels: Optional[dict] = None,
 ) -> Path:
     info = info or probe_media(src)
     target_ext = target_ext.lower()
@@ -1364,11 +1365,34 @@ def transcode_audio(
     if not (0 <= audio_ordinal < len(streams)):
         audio_ordinal = 0
 
+    stream = streams[audio_ordinal]
+    picked = _channel_selection(
+        stream, (audio_channels or {}).get(audio_ordinal)
+    )
+
     dst_path = Path(dst)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = _temp_output(dst_path)
 
     def build(copy_streams: bool) -> List[str]:
+        if picked:
+            # 选声道必须走滤镜，不能直接复制流；统一重新编码。
+            label = "vcac_audio_out"
+            args = [
+                "-i", info.path,
+                "-filter_complex",
+                _channel_filter(f"0:a:{audio_ordinal}", picked, label),
+                "-map", f"[{label}]",
+                "-vn", "-map_metadata", "0",
+            ]
+            codec, lossy = _AUDIO_ENCODE_ARGS.get(
+                target_ext, ("aac", True)
+            )
+            args += ["-c:a", codec]
+            if lossy and bitrate:
+                args += ["-b:a", bitrate]
+            args.append(str(temp_path))
+            return args
         args = [
             "-i", info.path,
             "-map", f"0:a:{audio_ordinal}",
@@ -1385,7 +1409,10 @@ def transcode_audio(
         return args
 
     try:
-        if mode == "copy":
+        if picked:
+            # 声道映射需要滤镜，直接重编码
+            _run_ffmpeg(build(False), info.duration_ms, progress, cancel_token)
+        elif mode == "copy":
             _run_ffmpeg(build(True), info.duration_ms, progress, cancel_token)
         elif mode == "encode":
             _run_ffmpeg(build(False), info.duration_ms, progress, cancel_token)
@@ -1423,6 +1450,7 @@ def extract_audio_tracks(
     info: Optional[MediaInfo] = None,
     progress: Optional[Callable[[int, str], None]] = None,
     cancel_token: Optional[CancelToken] = None,
+    audio_channels: Optional[dict] = None,
 ) -> tuple[List[Path], List[str]]:
     """把一个文件的若干音频轨分别导出成独立文件。"""
     info = info or probe_media(src)
@@ -1446,9 +1474,15 @@ def extract_audio_tracks(
         if stream.title:
             label += f"-{_sanitize(stream.title)}"
 
+        picked = _channel_selection(
+            stream, (audio_channels or {}).get(ordinal)
+        )
         if target_ext == "copy":
             ext = audio_copy_extension(stream.codec)
             mode = "copy"
+            if picked and ext not in _AUDIO_ENCODE_ARGS:
+                # 源封装不支持重编码（如 DTS / TrueHD），选声道后改用 AAC。
+                ext = ".m4a"
         else:
             ext = target_ext if target_ext.startswith(".") else f".{target_ext}"
             mode = "encode"
@@ -1465,6 +1499,7 @@ def extract_audio_tracks(
                 src, str(dst), ext, audio_ordinal=ordinal,
                 bitrate=bitrate, mode=mode, info=info,
                 progress=sub_progress, cancel_token=cancel_token,
+                audio_channels=audio_channels,
             ))
         except CancelledError:
             raise

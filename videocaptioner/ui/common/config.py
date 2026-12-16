@@ -274,6 +274,13 @@ class Config(QConfig):
         12,
         RangeValidator(4, 60),
     )
+    # 精准检查字幕：音频停顿超过这个秒数而字幕仍连着时也断开（默认 0.8 秒）
+    inspector_semantic_split_gap_sec = ConfigItem(
+        "Subtitle",
+        "InspectorSemanticSplitGapSec",
+        0.8,
+        RangeValidator(0.2, 5.0),
+    )
     # 视频渲染：gpu = libmpv OpenGL（默认）；sw = 软件渲染回退
     video_render_mode = OptionsConfigItem(
         "Video",

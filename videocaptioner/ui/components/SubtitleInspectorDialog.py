@@ -114,7 +114,10 @@ from videocaptioner.core.utils.semantic_split import (
     split_subtitles_by_semantics,
     split_translation_by_weights,
 )
-from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
+from videocaptioner.ui.components.SpinBoxSettingCard import (
+    DoubleSpinBoxSettingCard,
+    SpinBoxSettingCard,
+)
 from videocaptioner.core.utils.text_utils import count_words
 from videocaptioner.core.utils.video_utils import (
     get_media_duration_ms,
@@ -3276,6 +3279,8 @@ class SubtitleInspectorPage(QWidget):
         self._wave_cache_path: Optional[Path] = None
         self._peaks: List[float] = []
         self._bucket_ms = 20
+        self._semantic_gap_sec: float = 0.8
+        self._semantic_gap_list: List[tuple] = []
         self._fullscreen_dialog: Optional[FullscreenInspectorDialog] = None
         self.video = None
         self._video_primed = False
@@ -6700,6 +6705,116 @@ class SubtitleInspectorPage(QWidget):
             thread.cancel()
 
     # ------------------------------------------------------------ 语义拆分字幕
+    def _prepare_audio_gap_splits(self, gap_sec: float) -> int:
+        """设置音频停顿断开的阈值（毫秒）。"""
+        gap_ms = max(200, int(round(float(gap_sec) * 1000)))
+        self._semantic_gap_list = []
+        return gap_ms
+
+    def _segment_gap_cuts(self, start: int, end: int, gap_ms: int):
+        """找出字幕内部超过阈值的安静间隔（返回中心毫秒，间隔毫秒）。"""
+        duration = int(end) - int(start)
+        if (
+            duration < 240
+            or not self._peaks
+            or self._bucket_ms <= 0
+            or gap_ms <= 0
+        ):
+            return []
+        bucket = self._bucket_ms
+        i0 = max(0, int(round(start / bucket)))
+        i1 = min(len(self._peaks), int(round(end / bucket)))
+        chunk = self._peaks[i0:i1]
+        if len(chunk) < 3:
+            return []
+        ordered = sorted(chunk)
+        speech_level = float(ordered[int(len(ordered) * 0.90)])
+        if speech_level <= 0.0005:
+            return []
+        # 以本段语音电平为参照：低于语音峰值约 -18dB 持续超过阈值即视为停顿。
+        # 不依赖整条音频的静音占比，长视频里只有少数几处停顿也能检测到。
+        threshold = speech_level * 0.12
+        min_silent = max(1, int(round(gap_ms / bucket)))
+        min_part = max(80, min(200, duration // 4))
+        cuts = []
+        index = 0
+        n = len(chunk)
+        while index < n:
+            if chunk[index] >= threshold:
+                index += 1
+                continue
+            run_start = index
+            while index < n and chunk[index] < threshold:
+                index += 1
+            run_end = index
+            if run_end - run_start < min_silent:
+                continue
+            # 必须夹在字幕中间，且两侧都还有语音，才适合作为断点
+            if run_start <= 0 or run_end >= n:
+                continue
+            gap_start = start + run_start * bucket
+            gap_end = start + run_end * bucket
+            if gap_start <= start + min_part or gap_end >= end - min_part:
+                continue
+            cuts.append(
+                ((gap_start + gap_end) // 2, (run_end - run_start) * bucket)
+            )
+        return cuts
+
+    def _split_segment_at_gaps(self, seg: ASRDataSeg, gap_ms: int):
+        """把跨过大段语音停顿的一条字幕拆成多条。"""
+        text = (seg.text or "").strip()
+        if len(text) < 2:
+            return [seg]
+        start, end = int(seg.start_time), int(seg.end_time)
+        cuts = self._segment_gap_cuts(start, end, gap_ms)
+        if not cuts:
+            return [seg]
+        word_count = max(1, count_words(text))
+        max_parts = min(word_count, len(text))
+        if max_parts < 2:
+            return [seg]
+        if len(cuts) > max_parts - 1:
+            # 停顿比文本能拆的段数还多时，优先保留最长的停顿
+            cuts = sorted(cuts, key=lambda item: item[1], reverse=True)
+            cuts = sorted(cuts[: max_parts - 1])
+        bounds = [start] + [cut[0] for cut in cuts] + [end]
+        # 保证每段至少 60ms，避免极短残片
+        for i in range(1, len(bounds) - 1):
+            bounds[i] = max(bounds[i], bounds[i - 1] + 60)
+        for i in range(len(bounds) - 2, 0, -1):
+            bounds[i] = min(bounds[i], bounds[i + 1] - 60)
+        if any(bounds[i + 1] - bounds[i] < 40 for i in range(len(bounds) - 1)):
+            return [seg]
+        weights = [
+            max(1, bounds[i + 1] - bounds[i])
+            for i in range(len(bounds) - 1)
+        ]
+        pieces = split_translation_by_weights(text, weights)
+        if len(pieces) != len(weights) or any(not p.strip() for p in pieces):
+            return [seg]
+        translated = (seg.translated_text or "").strip()
+        if translated:
+            piece_weights = [max(1, count_words(piece)) for piece in pieces]
+            translated_pieces = split_translation_by_weights(
+                translated, piece_weights
+            )
+        else:
+            translated_pieces = [""] * len(pieces)
+        return [
+            ASRDataSeg(
+                piece.strip(),
+                bounds[i],
+                max(bounds[i] + 1, bounds[i + 1]),
+                translated_text=(
+                    translated_pieces[i]
+                    if i < len(translated_pieces)
+                    else ""
+                ),
+            )
+            for i, piece in enumerate(pieces)
+        ]
+
     def semantic_split_with_dialog(self):
         """根据语义把超过最大词数的字幕拆成多条字幕。"""
         self._apply_script_edits()
@@ -6721,12 +6836,26 @@ class SubtitleInspectorPage(QWidget):
         if not dialog.exec_():
             return
         max_words = int(cfg.inspector_semantic_split_max_words.value or 12)
-        if not any(
+        gap_sec = float(cfg.inspector_semantic_split_gap_sec.value or 0.8)
+        gap_sec = max(0.2, min(5.0, gap_sec))
+        self._semantic_gap_sec = gap_sec
+        gap_ms = self._prepare_audio_gap_splits(gap_sec)
+        has_overlong = any(
             count_words(seg.text or "") > max_words for seg in self.segments
-        ):
+        )
+        has_gap = any(
+            self._segment_gap_cuts(
+                int(seg.start_time), int(seg.end_time), gap_ms
+            )
+            and len((seg.text or "").strip()) >= 2
+            for seg in self.segments
+        )
+        if not has_overlong and not has_gap:
             InfoBar.info(
                 self.tr("无需拆分"),
-                self.tr("没有超过 {0} 个词的字幕。").format(max_words),
+                self.tr(
+                    "没有超过 {0} 个词、也没有跨过 {1:.1f} 秒音频停顿的字幕。"
+                ).format(max_words, gap_sec),
                 duration=3000,
                 parent=self,
                 position=InfoBarPosition.BOTTOM,
@@ -6821,11 +6950,66 @@ class SubtitleInspectorPage(QWidget):
             )
             return
         pieces_map = dict(getattr(result, "pieces", {}) or {})
-        if not pieces_map:
+        gap_ms = max(200, int(round(self._semantic_gap_sec * 1000)))
+        old_count = len(self.segments)
+        new_segments: List[ASRDataSeg] = []
+        first_changed = None
+        changed_rows = 0
+        gap_split_count = 0
+        for row, seg in enumerate(self.segments):
+            pieces = pieces_map.get(row)
+            intermediates: List[ASRDataSeg] = []
+            if pieces and len(pieces) >= 2:
+                weights = [max(1, count_words(piece)) for piece in pieces]
+                bounds = self._semantic_split_bounds(row, seg, weights)
+                translated_pieces = (
+                    split_translation_by_weights(seg.translated_text, weights)
+                    if (seg.translated_text or "").strip()
+                    else [""] * len(pieces)
+                )
+                for k, piece in enumerate(pieces):
+                    intermediates.append(
+                        ASRDataSeg(
+                            piece.strip(),
+                            bounds[k],
+                            max(bounds[k] + 1, bounds[k + 1]),
+                            translated_text=(
+                                translated_pieces[k]
+                                if k < len(translated_pieces)
+                                else ""
+                            ),
+                        )
+                    )
+            else:
+                intermediates = [seg]
+
+            expanded: List[ASRDataSeg] = []
+            for mid in intermediates:
+                parts = self._split_segment_at_gaps(mid, gap_ms)
+                if len(parts) > 1:
+                    gap_split_count += 1
+                expanded.extend(parts)
+
+            row_changed = (
+                bool(pieces and len(pieces) >= 2)
+                or len(expanded) != 1
+                or expanded[0] is not seg
+            )
+            if row_changed:
+                changed_rows += 1
+                if first_changed is None:
+                    first_changed = len(new_segments)
+            new_segments.extend(expanded)
+
+        unchanged = (
+            len(new_segments) == len(self.segments)
+            and all(a is b for a, b in zip(new_segments, self.segments))
+        )
+        if unchanged:
             self.status_label.setText(self.tr("没有需要拆分的字幕"))
             InfoBar.info(
                 self.tr("无需拆分"),
-                message or self.tr("没有超过最大词数的字幕。"),
+                message or self.tr("没有需要拆分的字幕。"),
                 duration=3000,
                 parent=self,
                 position=InfoBarPosition.BOTTOM,
@@ -6833,36 +7017,6 @@ class SubtitleInspectorPage(QWidget):
             return
         self._last_history_time = 0
         self._snapshot()
-        old_count = len(self.segments)
-        new_segments: List[ASRDataSeg] = []
-        first_changed = None
-        for row, seg in enumerate(self.segments):
-            pieces = pieces_map.get(row)
-            if not pieces or len(pieces) < 2:
-                new_segments.append(seg)
-                continue
-            if first_changed is None:
-                first_changed = len(new_segments)
-            weights = [max(1, count_words(piece)) for piece in pieces]
-            bounds = self._semantic_split_bounds(row, seg, weights)
-            translated_pieces = (
-                split_translation_by_weights(seg.translated_text, weights)
-                if (seg.translated_text or "").strip()
-                else [""] * len(pieces)
-            )
-            for k, piece in enumerate(pieces):
-                new_segments.append(
-                    ASRDataSeg(
-                        piece.strip(),
-                        bounds[k],
-                        max(bounds[k] + 1, bounds[k + 1]),
-                        translated_text=(
-                            translated_pieces[k]
-                            if k < len(translated_pieces)
-                            else ""
-                        ),
-                    )
-                )
         self.segments = new_segments
         self.asr_data.segments = self.segments
         self._rebuild_all()
@@ -6872,11 +7026,17 @@ class SubtitleInspectorPage(QWidget):
         self.status_label.setText(
             self.tr("已拆分为 {0} 条字幕").format(len(self.segments))
         )
+        detail = self.tr(
+            "已拆分 {0} 条字幕，共 {1} 条（原 {2} 条）"
+        ).format(changed_rows, len(self.segments), old_count)
+        if gap_split_count:
+            detail += self.tr("，其中 {0} 处按音频停顿断开").format(
+                gap_split_count
+            )
+        detail += self.tr("；Ctrl+Z 可撤回。")
         InfoBar.success(
-            self.tr("语义拆分完成"),
-            self.tr(
-                "已把 {0} 条过长字幕拆成多条，共 {1} 条（原 {2} 条）；Ctrl+Z 可撤回。"
-            ).format(len(pieces_map), len(self.segments), old_count),
+            self.tr("拆分完成"),
+            detail,
             duration=4500,
             parent=self,
             position=InfoBarPosition.BOTTOM,
@@ -7429,7 +7589,7 @@ class SubtitleInspectorPage(QWidget):
 
 
 class SemanticSplitDialog(MessageBoxBase):
-    """按语义拆分字幕：设置每条字幕的最大词数。"""
+    """按语义拆分字幕：设置每条字幕的最大词数和音频停顿阈值。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -7443,10 +7603,22 @@ class SemanticSplitDialog(MessageBoxBase):
             maximum=60,
             parent=self,
         )
+        self.gap_card = DoubleSpinBoxSettingCard(
+            cfg.inspector_semantic_split_gap_sec,
+            FIF.CUT,
+            self.tr("音频停顿断开阈值（秒）"),
+            self.tr("句内声音间隔超过该值且字幕仍连着时断开（默认 0.8 秒）"),
+            minimum=0.2,
+            maximum=5.0,
+            decimals=1,
+            step=0.1,
+            parent=self,
+        )
         hint = CaptionLabel(
             self.tr(
                 "超过上限的字幕会用小型语义模型自动找断点拆成多条，"
-                "时间按文字比例分配并吸附到附近停顿；可用 Ctrl+Z 撤回。"
+                "时间按文字比例分配并吸附到附近停顿；跨过音频长停顿的字幕"
+                "也会按停顿自动断开。可用 Ctrl+Z 撤回。"
             ),
             self,
         )
@@ -7454,8 +7626,9 @@ class SemanticSplitDialog(MessageBoxBase):
         hint.setStyleSheet("color: rgba(128,128,128,0.9);")
         self.viewLayout.addWidget(self.titleLabel)
         self.viewLayout.addWidget(self.max_words_card)
+        self.viewLayout.addWidget(self.gap_card)
         self.viewLayout.addWidget(hint)
-        self.widget.setMinimumWidth(480)
+        self.widget.setMinimumWidth(520)
         self.yesButton.setText(self.tr("开始拆分"))
         self.cancelButton.setText(self.tr("取消"))
 

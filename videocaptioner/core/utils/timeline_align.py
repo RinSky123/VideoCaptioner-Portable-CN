@@ -930,11 +930,19 @@ def _accept_proposal(
         new_end = min(new_end, int(duration_ms))
     new_start = max(0, new_start)
     new_end = max(0, new_end)
-    if new_end - new_start < 100:
+    old_dur = max(1, old_end - old_start)
+    min_new_dur = 80 if old_dur < 1000 else 100
+    if new_end - new_start < min_new_dur:
         return False
+    # 短字幕的容差调小，否则几十毫秒的偏差会被直接忽略，
+    # 看起来就像 0.x 秒的字幕没有校正。
+    if old_dur < 1200:
+        min_change = max(40, min(120, int(old_dur * 0.1)))
+    else:
+        min_change = _MIN_CHANGE_MS
     if (
-        abs(new_start - old_start) < _MIN_CHANGE_MS
-        and abs(new_end - old_end) < _MIN_CHANGE_MS
+        abs(new_start - old_start) < min_change
+        and abs(new_end - old_end) < min_change
     ):
         return False
     if (
@@ -942,9 +950,11 @@ def _accept_proposal(
         or abs(new_end - old_end) > _MAX_SHIFT_MS
     ):
         return False
-    old_dur = max(1, old_end - old_start)
     ratio = (new_end - new_start) / old_dur
-    if ratio < 0.3 or ratio > 3.0:
+    if old_dur < 1000:
+        if ratio < 0.25 or ratio > 4.0:
+            return False
+    elif ratio < 0.3 or ratio > 3.0:
         return False
     return True
 
@@ -1297,7 +1307,10 @@ def compute_model_alignment(
             ns = times[idx - 1][1]
         if idx + 1 < len(times) and ne > times[idx + 1][0]:
             ne = times[idx + 1][0]
-        min_len = max(100, int((orig_e - orig_s) * 0.5))
+        # 短字幕校正后时长可能明显变短（例如原来 0.8 秒实际只有 0.3 秒），
+        # 这里只防止被相邻字幕挤成一条极短残片，不再按原时长的一半强行回退。
+        old_dur = max(1, orig_e - orig_s)
+        min_len = max(60, min(100, int(old_dur * 0.25)))
         if ne - ns < min_len:
             times[idx] = (orig_s, orig_e)
             continue
