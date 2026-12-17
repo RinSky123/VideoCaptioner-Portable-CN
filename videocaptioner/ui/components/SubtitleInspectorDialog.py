@@ -1010,6 +1010,7 @@ class WaveformWidget(QWidget):
     blockTranslationEdited = pyqtSignal(int, str)
     blockSplitRequested = pyqtSignal(int, int)
     interactionStarted = pyqtSignal()
+    blockMoveStarted = pyqtSignal(int)
     selectionChanged = pyqtSignal(list)
 
     MIN_SPAN_MS = 3000
@@ -1045,6 +1046,12 @@ class WaveformWidget(QWidget):
         self._drag_edge = ""  # start / end
         self._drag_press_x = 0
         self._drag_activated = False
+        self._block_drag_index = -1
+        self._block_drag_press_x = 0
+        self._block_drag_press_ms = 0
+        self._block_drag_activated = False
+        self._block_drag_orig_start = 0
+        self._block_drag_orig_end = 0
         self._panning = False
         self._scrubbing = False
         self._pan_x = 0
@@ -1830,11 +1837,18 @@ class WaveformWidget(QWidget):
                     self._extend_selection(index)
                     self.seekRequested.emit(self._ms_at(event.x()))
                     return
-                # 普通点击：只选这一条。定位交给选中逻辑（句中点居中），
-                # 这里不要再按鼠标位置 seek 一次，否则会把居中覆盖掉。
+                # 普通按下：选中这条字幕，准备拖动整条字幕；
+                # 松手时若没有拖动，再按原来的点击行为定位。
                 self._selected = [index]
                 self._selection_anchor = index
-                self.segmentSelected.emit(index)
+                self._block_drag_index = index
+                self._block_drag_press_x = event.x()
+                self._block_drag_press_ms = self._ms_at(event.x())
+                self._block_drag_activated = False
+                seg = self._segments[index]
+                self._block_drag_orig_start = int(seg.start_time)
+                self._block_drag_orig_end = int(seg.end_time)
+                self.selectionChanged.emit([index])
                 self.update()
                 return
             # 字幕块之间的空白：拖出选框批量选择
@@ -1914,11 +1928,53 @@ class WaveformWidget(QWidget):
                 self.scrubMoved.emit(self._center_ms())
             self.update()
             return
+        if self._block_drag_index >= 0:
+            index = self._block_drag_index
+            if not (0 <= index < len(self._segments)):
+                self._block_drag_index = -1
+                return
+            if not self._block_drag_activated:
+                if abs(event.x() - self._block_drag_press_x) < 3:
+                    return
+                self._block_drag_activated = True
+                self.setCursor(Qt.ClosedHandCursor)
+                self.blockMoveStarted.emit(index)
+            seg = self._segments[index]
+            duration = max(
+                100, self._block_drag_orig_end - self._block_drag_orig_start
+            )
+            delta_ms = self._ms_at(event.x()) - self._block_drag_press_ms
+            target_start = self._block_drag_orig_start + delta_ms
+            target_start = int(round(target_start / 10.0) * 10)
+            lower = (
+                0
+                if index == 0
+                else int(self._segments[index - 1].end_time) + 1
+            )
+            upper = (
+                self._duration_ms
+                if index + 1 >= len(self._segments)
+                else int(self._segments[index + 1].start_time) - 1
+            )
+            max_start = upper - duration
+            if max_start >= lower:
+                new_start = max(lower, min(target_start, max_start))
+                seg.start_time = new_start
+                seg.end_time = new_start + duration
+                self.segmentTimesChanged.emit(index)
+            self.update()
+            return
         if self._drag_index < 0:
             hit = self._edge_at(event.x(), event.y())
-            self.setCursor(
-                Qt.SizeHorCursor if hit is not None else Qt.PointingHandCursor
-            )
+            if hit is not None:
+                self.setCursor(Qt.SizeHorCursor)
+            elif (
+                event.y() <= self.BLOCK_TOP + self._block_height() + 4
+                and self._block_at(event.x()) >= 0
+            ):
+                self.setCursor(Qt.OpenHandCursor)
+            else:
+                self.setCursor(Qt.PointingHandCursor)
             return
         index = self._drag_index
         if not (0 <= index < len(self._segments)):
@@ -2001,6 +2057,20 @@ class WaveformWidget(QWidget):
             else:
                 self.seekRequested.emit(position)
             self._scrubbing = False
+            self.update()
+            return
+        if self._block_drag_index >= 0:
+            index = self._block_drag_index
+            activated = self._block_drag_activated
+            self._block_drag_index = -1
+            self._block_drag_activated = False
+            self.setCursor(Qt.PointingHandCursor)
+            if activated:
+                if 0 <= index < len(self._segments):
+                    self.segmentTimesChanged.emit(index)
+            elif 0 <= index < len(self._segments):
+                # 没拖动就是普通点击：按原来的行为选中并定位
+                self.segmentSelected.emit(index)
             self.update()
             return
         if self._drag_index >= 0:
@@ -3977,6 +4047,7 @@ class SubtitleInspectorPage(QWidget):
             self._on_block_split_requested
         )
         self.waveform.interactionStarted.connect(self._finish_table_edit)
+        self.waveform.blockMoveStarted.connect(self._on_wave_block_move_started)
         root.addWidget(self.waveform)
 
         self.wave_scroll = QScrollBar(Qt.Horizontal, self)
@@ -4065,7 +4136,8 @@ class SubtitleInspectorPage(QWidget):
         self.hint_label.setToolTip(
             self.tr(
                 "完整快捷键：空格播放 · ←/→ 逐帧 · Shift+回车 拆分 · "
-                "Ctrl+滚轮缩放 · 双击改字 · 拖框/Ctrl 多选 · Del 删除"
+                "Ctrl+滚轮缩放 · 双击改字 · 拖字幕块移动 · 拖边缘改出入点 · "
+                "拖框/Ctrl 多选 · Del 删除"
             )
         )
         self.hint_label.setStyleSheet(f"color: {self._dimmer_text};")
@@ -6010,6 +6082,11 @@ class SubtitleInspectorPage(QWidget):
         if self.waveform.is_fixed_playhead():
             value = value - span // 2
         self.waveform.set_view_start(value)
+
+    def _on_wave_block_move_started(self, row: int):
+        """拖动整条字幕前先存一份撤销快照。"""
+        self._last_history_time = 0
+        self._snapshot()
 
     def _on_waveform_times_changed(self, row: int):
         """在波形上拖动字幕出入点后，刷新列表和状态。"""
