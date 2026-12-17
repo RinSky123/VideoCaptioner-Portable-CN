@@ -651,15 +651,32 @@ def collapse_segments_by_translation(
             previous = merged[-1]
             gap = seg.start_time - previous.end_time
             unfinished = not _ends_with_sentence_punct(previous.text)
-            joined_len = len((previous.text or "").strip()) + len(
-                (seg.text or "").strip()
-            ) + 1
-            too_long = bool(max_line_length) and joined_len > max_line_length
+            prev_trans = (previous.translated_text or "").strip()
+            cur_trans = (seg.translated_text or "").strip()
+            # 是否过长要看「译文」：中文目标时用原文英文长度去比中文字数上限，
+            # 会把一句很短的译文误判为太长而不合并，导致「…叫」和「小明」被拆开。
+            if prev_trans and cur_trans:
+                joined_trans = _join_text(prev_trans, cur_trans)
+                if is_mainly_cjk(joined_trans):
+                    trans_len = len(re.sub(r"\s+", "", joined_trans))
+                else:
+                    trans_len = len(joined_trans.split())
+                too_long = bool(max_line_length) and trans_len > max_line_length
+                has_translation = True
+            else:
+                joined_orig = _join_text(previous.text, seg.text)
+                too_long = bool(max_line_length) and len(
+                    joined_orig
+                ) > max_line_length
+                has_translation = False
             if unfinished and gap <= 1500 and not too_long:
                 previous.text = _join_text(previous.text, seg.text)
-                previous.translated_text = _join_text(
-                    previous.translated_text, seg.translated_text
-                )
+                if has_translation:
+                    previous.translated_text = _join_text(
+                        previous.translated_text, seg.translated_text
+                    )
+                elif seg.translated_text and not previous.translated_text:
+                    previous.translated_text = seg.translated_text
                 previous.end_time = max(previous.end_time, seg.end_time)
                 continue
         merged.append(seg)

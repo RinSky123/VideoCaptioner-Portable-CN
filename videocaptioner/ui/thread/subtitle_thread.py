@@ -310,29 +310,29 @@ class SubtitleThread(QThread):
                 )
                 asr_data = translated
 
+                # 同一句被拆成几个碎片的译文先并回一条（必须在去标点之前，
+                # 否则句末标点被删掉后无法判断哪些片段属于同一句）。
+                line_limit = (
+                    subtitle_config.max_word_count_cjk
+                    if subtitle_config.target_language
+                    in _CJK_TARGET_LANGUAGES
+                    else subtitle_config.max_word_count_english
+                )
+                collapsed = self._safe_step(
+                    "合并同句",
+                    lambda: collapse_segments_by_translation(
+                        asr_data, line_limit
+                    ),
+                )
+                if (
+                    collapsed is not None
+                    and len(collapsed.segments) != len(asr_data.segments)
+                ):
+                    asr_data = collapsed
+
                 # 移除末尾标点符号（可在字幕设置里关掉）
                 if subtitle_config.remove_punctuation:
                     self._safe_step("去除末尾标点", asr_data.remove_punctuation)
-                # 语义球翻译：同一句译文被字数规则拆开的几段并回一条
-                if self._spheres_rebuilt:
-                    # 合并后别超过翻译字幕的字数上限，太长就保持拆分
-                    line_limit = (
-                        subtitle_config.max_word_count_cjk
-                        if subtitle_config.target_language
-                        in _CJK_TARGET_LANGUAGES
-                        else subtitle_config.max_word_count_english
-                    )
-                    collapsed = self._safe_step(
-                        "合并同句",
-                        lambda: collapse_segments_by_translation(
-                            asr_data, line_limit
-                        ),
-                    )
-                    if (
-                        collapsed is not None
-                        and len(collapsed.segments) != len(asr_data.segments)
-                    ):
-                        asr_data = collapsed
                 self.update_all.emit(asr_data.to_json())
 
             self.cancel_token.check()
