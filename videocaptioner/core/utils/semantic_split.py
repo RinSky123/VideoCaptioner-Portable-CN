@@ -616,14 +616,28 @@ def split_subtitles_by_semantics(
     return result
 
 
-def split_translation_by_weights(text: str, weights: List[int]) -> List[str]:
-    """按原文各段的词数比例，把译文也切成同样段数（尽量切在标点/空格处）。"""
+_CUT_PUNCT = "，,。.!?！？；;：:、…"
+
+
+def _is_no_space_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3040 <= code <= 0x30FF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0x0E00 <= code <= 0x0EFF
+        or 0x1000 <= code <= 0x109F
+        or 0x1780 <= code <= 0x17FF
+        or 0x0900 <= code <= 0x0DFF
+    )
+
+
+def _is_latin_word_char(ch: str) -> bool:
+    return ch.isalnum() and not _is_no_space_char(ch)
+
+
+def _split_by_chars(text: str, weights: List[int]) -> List[str]:
     n = len(weights)
-    if n <= 1:
-        return [text or ""]
-    text = (text or "").strip()
-    if not text:
-        return [""] * n
     total = sum(max(0, w) for w in weights)
     if total <= 0:
         weights = [1] * n
@@ -636,29 +650,132 @@ def split_translation_by_weights(text: str, weights: List[int]) -> List[str]:
         target = max(1, min(len(text) - 1, target))
         if cuts:
             target = max(target, cuts[-1] + 1)
-        window = max(3, len(text) // 20)
-        lo = max(0 if not cuts else cuts[-1] + 1, target - window)
-        hi = min(len(text) - 1, target + window)
-        best = target
-        best_score = 999.0
-        for pos in range(lo, hi + 1):
-            if pos <= 0 or pos >= len(text):
-                continue
-            left, right = text[pos - 1], text[pos]
-            score = abs(pos - target) * 0.5
-            if left in "，,。.!?！？；;：:、":
-                score -= 6
-            elif right.isspace() or left.isspace():
-                score -= 4
-            elif right in "，,。.!?！？；;：:":
-                score += 3
-            if score < best_score:
-                best_score = score
-                best = pos
-        cuts.append(min(len(text) - 1, best))
+        cuts.append(target)
     pieces: List[str] = []
     cursor = 0
     for cut in cuts + [len(text)]:
         pieces.append(text[cursor:cut].strip())
         cursor = cut
     return pieces
+
+
+def split_text_by_weights(text: str, weights: List[int]) -> List[str]:
+    """按权重把文本切成同样段数。
+
+    中文等不用空格的语言按字分配；英文等空格分词语言按单词分配，
+    并且不会把英文单词从中间切开；优先切在标点或空格处。
+    """
+    n = len(weights)
+    if n <= 1:
+        return [text or ""]
+    text = (text or "").strip()
+    if not text:
+        return [""] * n
+    total = sum(max(0, w) for w in weights)
+    if total <= 0:
+        weights = [1] * n
+        total = n
+
+    # 每个边界位置累计“词/字”单位数：CJK 每字 1，拉丁单词 1
+    length = len(text)
+    units = [0] * (length + 1)
+    in_word = False
+    for i, ch in enumerate(text):
+        if ch.isspace():
+            units[i + 1] = units[i]
+            in_word = False
+        elif _is_no_space_char(ch):
+            units[i + 1] = units[i] + 1
+            in_word = False
+        elif ch.isalnum():
+            if in_word:
+                units[i + 1] = units[i]
+            else:
+                units[i + 1] = units[i] + 1
+                in_word = True
+        elif (
+            ch in "-'’"
+            and in_word
+            and i + 1 < length
+            and text[i + 1].isalnum()
+        ):
+            units[i + 1] = units[i]
+        else:
+            units[i + 1] = units[i]
+            in_word = False
+    total_units = units[-1]
+    if total_units < n:
+        return _split_by_chars(text, weights)
+
+    allowed: List[int] = []
+    for pos in range(1, length):
+        left, right = text[pos - 1], text[pos]
+        # 不切开英文/数字单词
+        if _is_latin_word_char(left) and _is_latin_word_char(right):
+            continue
+        if (
+            left in "-'’"
+            and pos >= 2
+            and _is_latin_word_char(text[pos - 2])
+            and _is_latin_word_char(right)
+        ):
+            continue
+        if (
+            right in "-'’"
+            and pos + 1 < length
+            and _is_latin_word_char(left)
+            and _is_latin_word_char(text[pos + 1])
+        ):
+            continue
+        allowed.append(pos)
+    if len(allowed) < n - 1:
+        return _split_by_chars(text, weights)
+
+    cuts: List[int] = []
+    acc = 0
+    for k in range(n - 1):
+        acc += max(0, weights[k])
+        target = total_units * acc / total
+        remaining_parts = n - 1 - k
+        best = None
+        best_score = 1e18
+        for pos in allowed:
+            if cuts and pos <= cuts[-1]:
+                continue
+            if pos <= 0 or pos >= length:
+                continue
+            score = abs(units[pos] - target) * 2.0
+            left, right = text[pos - 1], text[pos]
+            if left in _CUT_PUNCT:
+                score -= 10.0
+            elif right.isspace() or left.isspace():
+                score -= 2.0
+            if right in _CUT_PUNCT:
+                score += 6.0
+            remaining_units = total_units - units[pos]
+            if remaining_units < remaining_parts:
+                score += 1000.0 * (remaining_parts - remaining_units)
+            if score < best_score:
+                best_score = score
+                best = pos
+        if best is None:
+            target_pos = int(round(length * acc / total))
+            target_pos = max(1, min(length - 1, target_pos))
+            if cuts:
+                target_pos = max(target_pos, cuts[-1] + 1)
+            best = target_pos
+        cuts.append(best)
+
+    pieces: List[str] = []
+    cursor = 0
+    for cut in cuts + [length]:
+        pieces.append(text[cursor:cut].strip())
+        cursor = cut
+    if len(pieces) != n or any(not piece for piece in pieces):
+        return _split_by_chars(text, weights)
+    return pieces
+
+
+def split_translation_by_weights(text: str, weights: List[int]) -> List[str]:
+    """按原文各段的词数比例，把译文也切成同样段数（不切断英文单词）。"""
+    return split_text_by_weights(text, weights)

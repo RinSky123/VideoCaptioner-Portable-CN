@@ -1296,29 +1296,61 @@ def compute_model_alignment(
                 f"已处理 {processed}/{total} 条…",
             )
 
-    # 把建议应用到副本上并消解与相邻字幕的重叠
+    # 把建议应用到副本上并消解与相邻字幕的重叠。
+    # 多轮处理：某条被相邻挤得太短回退后，邻居也可能需要重新避让，
+    # 避免回退后的原时间又和已调整的邻居叠在一起、看起来像被合并。
     originals = [
         (int(seg.start_time), int(seg.end_time)) for seg in segments
     ]
     times = list(originals)
     for idx, (ns, ne, _engine, _conf) in proposals.items():
         times[idx] = (ns, ne)
+    active = set(proposals)
+    for _ in range(6):
+        changed_any = False
+        for i in range(len(times) - 1):
+            s1, e1 = times[i]
+            s2, e2 = times[i + 1]
+            if e1 <= s2:
+                continue
+            left_active = i in active
+            right_active = (i + 1) in active
+            if left_active and right_active:
+                boundary = (e1 + s2) // 2
+                boundary = max(s1 + 30, min(boundary, e2 - 30))
+                if boundary <= s1 or boundary >= e2:
+                    boundary = s2
+                if (s1, boundary) != times[i] or (boundary, e2) != times[i + 1]:
+                    times[i] = (s1, boundary)
+                    times[i + 1] = (boundary, e2)
+                    changed_any = True
+            elif left_active:
+                if s2 > s1:
+                    times[i] = (s1, s2)
+                    changed_any = True
+            elif right_active:
+                if e2 > e1:
+                    times[i + 1] = (e1, e2)
+                    changed_any = True
+        for idx in list(active):
+            s, e = times[idx]
+            orig_s, orig_e = originals[idx]
+            old_dur = max(1, orig_e - orig_s)
+            min_len = max(30, min(60, int(old_dur * 0.1)))
+            if e - s < min_len or e <= s:
+                times[idx] = (orig_s, orig_e)
+                active.discard(idx)
+                changed_any = True
+        if not changed_any:
+            break
+
     changes: Dict[int, Tuple[int, int, str, float]] = {}
-    for idx in sorted(proposals):
-        ns, ne, engine_name, confidence = proposals[idx]
+    for idx in sorted(active):
+        ns, ne = times[idx]
         orig_s, orig_e = originals[idx]
-        if idx > 0 and ns < times[idx - 1][1]:
-            ns = times[idx - 1][1]
-        if idx + 1 < len(times) and ne > times[idx + 1][0]:
-            ne = times[idx + 1][0]
-        # 短字幕校正后时长可能明显变短（例如原来 0.5 秒实际语音只有 0.06 秒），
-        # 这里只防止被相邻字幕挤成极短残片，不能因为原时长较长就回退模型结果。
-        old_dur = max(1, orig_e - orig_s)
-        min_len = max(30, min(60, int(old_dur * 0.1)))
-        if ne - ns < min_len:
-            times[idx] = (orig_s, orig_e)
+        if ns == orig_s and ne == orig_e:
             continue
-        times[idx] = (ns, ne)
+        _ns, _ne, engine_name, confidence = proposals[idx]
         changes[idx] = (ns, ne, engine_name, confidence)
         result.engine_counts[engine_name] = (
             result.engine_counts.get(engine_name, 0) + 1

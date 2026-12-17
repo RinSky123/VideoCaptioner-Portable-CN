@@ -6423,13 +6423,33 @@ class SubtitleInspectorPage(QWidget):
         )
 
         self._snapshot()
+        translated = (seg.translated_text or "").strip()
+        if translated:
+            weights = [
+                max(1, count_words(left_text)),
+                max(1, count_words(right_text)),
+            ]
+            translated_pieces = split_translation_by_weights(
+                translated, weights
+            )
+        else:
+            translated_pieces = ["", ""]
         left = ASRDataSeg(
             left_text,
             seg.start_time,
             split_time,
-            translated_text=seg.translated_text,
+            translated_text=(
+                translated_pieces[0] if translated_pieces else ""
+            ),
         )
-        right = ASRDataSeg(right_text, split_time, seg.end_time)
+        right = ASRDataSeg(
+            right_text,
+            split_time,
+            seg.end_time,
+            translated_text=(
+                translated_pieces[1] if len(translated_pieces) > 1 else ""
+            ),
+        )
         self.segments[row:row + 1] = [left, right]
         self._rebuild_all()
         self.select_row(row)
@@ -6901,6 +6921,38 @@ class SubtitleInspectorPage(QWidget):
             )
         return cuts
 
+    def _speech_threshold_for_range(self, start: int, end: int):
+        """取该时间范围内的人声电平阈值（与停顿检测一致），用于估算有效语音时长。"""
+        if not self._peaks or self._bucket_ms <= 0:
+            return None
+        bucket = self._bucket_ms
+        i0 = max(0, int(round(start / bucket)))
+        i1 = min(len(self._peaks), int(round(end / bucket)))
+        chunk = self._peaks[i0:i1]
+        if len(chunk) < 3:
+            return None
+        ordered = sorted(chunk)
+        speech_level = float(ordered[int(len(ordered) * 0.90)])
+        if speech_level <= 0.0005:
+            return None
+        return speech_level * 0.12
+
+    def _active_speech_ms(self, start: int, end: int, threshold) -> int:
+        if threshold is None or not self._peaks or self._bucket_ms <= 0:
+            return max(1, int(end) - int(start))
+        bucket = self._bucket_ms
+        i0 = max(0, int(round(start / bucket)))
+        i1 = min(len(self._peaks), int(round(end / bucket)))
+        if i1 <= i0:
+            return max(1, int(end) - int(start))
+        active = 0
+        for value in self._peaks[i0:i1]:
+            if value >= threshold:
+                active += 1
+        if active <= 0:
+            return 1
+        return max(1, active * bucket)
+
     def _split_segment_at_gaps(self, seg: ASRDataSeg, gap_ms: int):
         """把跨过大段语音停顿的一条字幕拆成多条。"""
         text = (seg.text or "").strip()
@@ -6926,10 +6978,18 @@ class SubtitleInspectorPage(QWidget):
             bounds[i] = min(bounds[i], bounds[i + 1] - 60)
         if any(bounds[i + 1] - bounds[i] < 40 for i in range(len(bounds) - 1)):
             return [seg]
+        # 按每段里的“有效语音时长”分配文字，而不是把停顿/首尾静音也算进去；
+        # 否则一边只有一两个词、另一边很长时，词会被错误分到短的一边。
+        threshold = self._speech_threshold_for_range(start, end)
         weights = [
-            max(1, bounds[i + 1] - bounds[i])
+            self._active_speech_ms(bounds[i], bounds[i + 1], threshold)
             for i in range(len(bounds) - 1)
         ]
+        if sum(weights) <= len(weights):
+            weights = [
+                max(1, bounds[i + 1] - bounds[i])
+                for i in range(len(bounds) - 1)
+            ]
         pieces = split_translation_by_weights(text, weights)
         if len(pieces) != len(weights) or any(not p.strip() for p in pieces):
             return [seg]
