@@ -12,6 +12,7 @@
 
 import hashlib
 import json
+import math
 import pickle
 import re
 import subprocess
@@ -1519,20 +1520,37 @@ class WaveformWidget(QWidget):
                     )
 
         # 峰值圆角波形条：软件绿 #28F08B，圆头圆角，矢量绘制。
-        # 波形条关闭抗锯齿并做像素对齐：高 DPI 下每个条条边缘更实，
-        # 播放滚动时不会糊成一片。
+        # 波形条按绝对时间网格取样，播放滚动时只是整条平移、形状不变，
+        # 不会因为每帧按固定屏幕 x 重新取样而高度乱跳、糊成一片。
         painter.setRenderHint(QPainter.Antialiasing, False)
         if self._duration_ms > 0 and self._peaks:
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor("#28F08B"))
-            step = 8
+            step_px = 8
             bar_w = 4.0
-            for x in range(0, rect.width(), step):
-                t0 = self._ms_at(x)
-                t1 = self._ms_at(x + step)
-                if t1 <= 0 or (self._duration_ms > 0 and t0 >= self._duration_ms):
+            slots = max(1, int(round(rect.width() / step_px)))
+            raw_interval = self._view_span_ms / float(slots)
+            bar_interval = max(1, int(round(raw_interval)))
+            view_start = int(self._view_start_ms)
+            view_end = view_start + int(self._view_span_ms)
+            k0 = int(math.floor(view_start / float(bar_interval)))
+            k = k0
+            view_span = max(1, int(self._view_span_ms))
+            width = max(1, rect.width())
+            while True:
+                t0 = k * bar_interval
+                if t0 >= view_end:
+                    break
+                k += 1
+                t1 = t0 + bar_interval
+                if t1 <= 0 or t0 >= self._duration_ms:
                     continue
-                peak = self._peak_at(t0, max(t0 + 1, t1))
+                x = int(round((t0 - view_start) / view_span * width))
+                if x >= width:
+                    break
+                if x + bar_w < 0:
+                    continue
+                peak = self._peak_at(max(0, t0), t1)
                 half = max(1.5, float(peak * (wave_h - 6) / 2))
                 top = int(round(wave_cy - half))
                 bar_h = max(3, int(round(half * 2)))
@@ -1865,6 +1883,8 @@ class WaveformWidget(QWidget):
             self._view_start_ms = self._clamp_view_start(
                 int(position - event.x() / max(1, self.width()) * self._view_span_ms)
             )
+            self._scroll_timer.stop()
+            self._view_start_f = float(self._view_start_ms)
             self._target_view_start = self._view_start_ms
             self._emit_view()
             self.scrubMoved.emit(position)
@@ -1877,6 +1897,11 @@ class WaveformWidget(QWidget):
                 delta / max(1, self.width()) * self._view_span_ms
             )
             self._clamp_view()
+            # 拖动期间直接跟手：清掉旧的滚动补间目标和定时器，防止松手/下一帧
+            # 又按旧目标把波形拉回去出现抽搐。
+            self._scroll_timer.stop()
+            self._view_start_f = float(self._view_start_ms)
+            self._target_view_start = self._view_start_ms
             self._emit_view()
             # 只有固定播放头模式才用“视野中心=播放位置”的拖动试听；
             # 非固定模式拖音轨只平移画面，播放头不跟着跑到中间。
@@ -3295,6 +3320,7 @@ class SubtitleInspectorPage(QWidget):
         self._active_menu = None
         self.subtitle_overlay = None
         self._win_filter_installed = False
+        self._app_filter_installed = False
         self._preview_spu_id = -1
         self._last_ass_add = 0.0
         self._ass_reload_timer = QTimer(self)
@@ -3339,6 +3365,8 @@ class SubtitleInspectorPage(QWidget):
         self._vlc_time = time.monotonic()
         # 暂停/弹窗/切页时把播放器对齐到界面位置，短时间内忽略旧报点
         self._position_guard_until = 0.0
+        # seek 后目标位置：播放器异步返回旧位置时忽略，直到真正到位
+        self._seek_target_ms: Optional[int] = None
         self._play_clock = QTimer(self)
         self._play_clock.setTimerType(Qt.PreciseTimer)
         self._play_clock.setInterval(_screen_frame_interval())
@@ -4679,18 +4707,27 @@ class SubtitleInspectorPage(QWidget):
             # 初始化时为了让 VLC 出第一帧会短暂播放，这期间不要把
             # 播放头往前带；否则最小化恢复后会看起来“自动走了几帧”。
             return
-        if time.monotonic() < self._position_guard_until:
-            # 刚把播放器对齐到界面位置，忽略这段时间内的旧位置报点
-            return
         if self._scrubbing:
             # 拖动/试听期间以鼠标位置为准，VLC 的旧报点不能把波形拉回去
             return
         reported = max(0, int(position_ms))
         now = time.monotonic()
-        if not self._play_state or self._scrubbing:
+        if not self._play_state:
+            # 暂停时界面位置是唯一基准：拖动、单步、点字幕都只走 seek_to，
+            # 播放器异步返回的旧位置不再去改波形/播放头，避免来回抽搐。
             self._vlc_position_ms = reported
             self._vlc_time = now
-            self._apply_position(reported)
+            return
+        if self._seek_target_ms is not None:
+            target = self._seek_target_ms
+            if abs(reported - target) <= 120:
+                self._seek_target_ms = None
+            elif now < self._position_guard_until:
+                return
+            else:
+                self._seek_target_ms = None
+        elif now < self._position_guard_until:
+            # 刚把播放器对齐到界面位置，忽略这段时间内的旧位置报点
             return
         # 播放中由 16ms 的 _play_clock_tick 直接读音频时钟刷新界面；
         # 这里只记录报点，不再用另一套补间去和它抢位置。
@@ -4818,6 +4855,17 @@ class SubtitleInspectorPage(QWidget):
             self._apply_position(position)
             return
         player = self.video.vlc_player
+        now = time.monotonic()
+        if self._seek_target_ms is not None:
+            target = self._seek_target_ms
+            current = int(player.position())
+            if abs(current - target) <= 120:
+                self._seek_target_ms = None
+            elif now < self._position_guard_until:
+                # seek 还没落位：不要用播放器返回的旧位置把播放头拉回去
+                return
+            else:
+                self._seek_target_ms = None
         position = int(player.position())
         duration = self.waveform._duration_ms
         reverse = bool(getattr(player, "isReverse", lambda: False)())
@@ -5047,8 +5095,10 @@ class SubtitleInspectorPage(QWidget):
                 self._prime_video()
             self._update_overlay(position_ms)
         self.waveform.set_position(position_ms)
-        # seek 之后的旧位置报点不要马上把播放头拉回去
-        self._position_guard_until = time.monotonic() + 0.8
+        # seek 之后的旧位置报点不要马上把播放头拉回去；
+        # 用目标位置判断是否真正落位，长视频 seek 慢也不会在中途抖一下。
+        self._seek_target_ms = position_ms
+        self._position_guard_until = time.monotonic() + 2.5
         # 全屏弹窗/外部界面靠这个信号同步播放头
         self.positionChanged.emit(position_ms)
 
@@ -5236,8 +5286,21 @@ class SubtitleInspectorPage(QWidget):
         self._update_overlay(position)
 
     def _is_text_editing(self) -> bool:
-        focused = self.focusWidget()
-        return isinstance(focused, (QLineEdit, QPlainTextEdit))
+        focused = QApplication.focusWidget()
+        if focused is None:
+            focused = self.focusWidget()
+        if isinstance(focused, (QLineEdit, QPlainTextEdit)):
+            return True
+        # 可编辑下拉框 / 数值框内部的输入控件也要让按键正常输入
+        try:
+            from PyQt5.QtWidgets import QAbstractSpinBox, QComboBox
+            if isinstance(focused, QAbstractSpinBox):
+                return True
+            if isinstance(focused, QComboBox) and focused.isEditable():
+                return True
+        except Exception:
+            pass
+        return False
 
     def _on_muted_changed(self, muted: bool):
         # 用户自己点了静音/取消静音时，恢复播放不要擅自改他的选择
@@ -5258,7 +5321,8 @@ class SubtitleInspectorPage(QWidget):
                 pass
             self._vlc_position_ms = target
             self._vlc_time = time.monotonic()
-            self._position_guard_until = time.monotonic() + 0.25
+            self._seek_target_ms = target
+            self._position_guard_until = time.monotonic() + 2.5
         try:
             if paused:
                 player.pause()
@@ -5279,6 +5343,7 @@ class SubtitleInspectorPage(QWidget):
         if self._reverse_playing:
             self._stop_reverse_playback(seek=False)
         self._scrubbing = True
+        self._seek_target_ms = None
         self._scrub_preview_enabled = self._drag_preview_enabled()
         self._scrub_was_playing = self._play_state
         self._last_scrub_time = 0.0
@@ -5470,7 +5535,8 @@ class SubtitleInspectorPage(QWidget):
         # 精确 seek 是异步的，落位前播放器还会报几次旧位置。
         # 这段时间内忽略这些回报，否则波形会被拉回拖动前的位置，
         # 再点播放就从老位置开始。
-        self._position_guard_until = time.monotonic() + 0.6
+        self._seek_target_ms = int(self._scrub_target_ms)
+        self._position_guard_until = time.monotonic() + 2.5
         self._scrubbing = False
         self._scrub_paused = False
         self._scrub_seek_pending = False
@@ -5986,7 +6052,81 @@ class SubtitleInspectorPage(QWidget):
             self.overlong_label.setText("")
 
     # --------------------------------------------------------------- 编辑操作
+    def _handle_app_key(self, event) -> bool:
+        """窗口级兜底快捷键：焦点在按钮/表格/下拉框上时也不被控件吞掉。"""
+        if (
+            QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
+        ):
+            return False
+        if not self.isVisible():
+            return False
+        window = self.window()
+        if window is None or not window.isVisible() or not window.isActiveWindow():
+            return False
+        try:
+            active = QApplication.activeWindow()
+            if active is not None and active is not window:
+                return False
+        except Exception:
+            pass
+        if self._is_text_editing():
+            return False
+        key = event.key()
+        mods = event.modifiers() & ~Qt.KeypadModifier
+        if key == Qt.Key_Space and mods in (Qt.NoModifier, Qt.ControlModifier):
+            if event.isAutoRepeat():
+                return True
+            self.toggle_play()
+            return True
+        if key in (Qt.Key_Left, Qt.Key_Right) and mods == Qt.NoModifier:
+            self.step_frame(-1 if key == Qt.Key_Left else 1)
+            return True
+        if key in (Qt.Key_Return, Qt.Key_Enter) and (
+            mods & (Qt.ShiftModifier | Qt.ControlModifier)
+        ) and not (mods & Qt.AltModifier):
+            self._split_current_by_shortcut()
+            return True
+        if key == Qt.Key_Z and mods == Qt.ControlModifier:
+            self.undo()
+            return True
+        if key == Qt.Key_Delete and mods == Qt.NoModifier:
+            self.delete_selected_rows()
+            return True
+        return False
+
+    def _release_text_focus_for_click(self, obj):
+        """点击波形/视频/表格等非输入区域时，把焦点从文本框拿走。
+
+        波形和视频控件默认不接受焦点；如果之前刚在文稿/搜索框里打过字，
+        焦点会一直留在文本框里，之后按空格就变成输入空格而不是播放暂停。
+        """
+        if not self.isVisible():
+            return
+        focused = QApplication.focusWidget()
+        if not isinstance(focused, (QLineEdit, QPlainTextEdit)):
+            return
+        target = obj if isinstance(obj, QWidget) else None
+        while target is not None:
+            if target is focused:
+                return
+            target = target.parentWidget()
+        if focused is self.script_edit:
+            try:
+                self._apply_script_edits()
+            except Exception:
+                pass
+        focused.clearFocus()
+
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseButtonPress:
+            try:
+                if event.button() == Qt.LeftButton:
+                    self._release_text_focus_for_click(obj)
+            except Exception:
+                pass
+        if event.type() == QEvent.KeyPress and self._handle_app_key(event):
+            return True
         # 播放条松手（无论按的是圆点还是滑槽）都要结束拖动，
         # 否则播放位置一直停在拖动开始时，点播放又回到老位置。
         if event.type() == QEvent.MouseButtonRelease:
@@ -7443,6 +7583,12 @@ class SubtitleInspectorPage(QWidget):
             except Exception:
                 pass
             self._win_filter_installed = False
+        if self._app_filter_installed:
+            try:
+                QApplication.instance().removeEventFilter(self)
+            except Exception:
+                pass
+            self._app_filter_installed = False
         if hasattr(self, "subtitle_overlay") and self.subtitle_overlay is not None:
             self.subtitle_overlay.hide()
             self.subtitle_overlay.deleteLater()
@@ -7490,6 +7636,10 @@ class SubtitleInspectorPage(QWidget):
         if window is not None and not self._win_filter_installed:
             window.installEventFilter(self)
             self._win_filter_installed = True
+        app = QApplication.instance()
+        if app is not None and not self._app_filter_installed:
+            app.installEventFilter(self)
+            self._app_filter_installed = True
         self._play_clock.start()
         self._overlay_timer.start()
         QTimer.singleShot(0, self._fit_video_widget)
@@ -7523,6 +7673,12 @@ class SubtitleInspectorPage(QWidget):
             pass
 
     def hideEvent(self, event):
+        if self._app_filter_installed:
+            try:
+                QApplication.instance().removeEventFilter(self)
+            except Exception:
+                pass
+            self._app_filter_installed = False
         self._cancel_timeline_align()
         self._cancel_semantic_split()
         self._scrub_timer.stop()
