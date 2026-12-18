@@ -141,6 +141,38 @@ def _screen_frame_interval() -> int:
         return 16
 
 
+def _forward_editor_margin_mouse(editor, event):
+    """把落在 QPlainTextEdit 内边距里的鼠标事件映射进文本视口。
+
+    QPlainTextEdit 带 padding 时 viewport 比控件本身小；点到内边距事件会发给
+    QPlainTextEdit 本身，冒泡到波形后触发“点到外面，提交并关闭编辑器”。
+    转发到 viewport 后光标能正常落位，编辑器不会退出。
+    """
+    try:
+        vp = editor.viewport()
+        local = vp.mapFrom(editor, event.pos())
+        x = max(0, min(max(0, vp.width() - 1), local.x()))
+        y = max(0, min(max(0, vp.height() - 1), local.y()))
+        button = event.button()
+        if button == Qt.NoButton:
+            button = Qt.LeftButton
+        buttons = (
+            Qt.NoButton
+            if event.type() == QEvent.MouseButtonRelease
+            else Qt.LeftButton
+        )
+        forwarded = QMouseEvent(
+            event.type(),
+            QPointF(x, y),
+            button,
+            buttons,
+            event.modifiers(),
+        )
+        QApplication.sendEvent(vp, forwarded)
+    except Exception:
+        pass
+
+
 def _format_ms(ms: int) -> str:
     """毫秒 -> HH:MM:SS,mmm（与 SRT 一致，方便直接编辑）。"""
     ms = max(0, int(ms))
@@ -1785,6 +1817,13 @@ class WaveformWidget(QWidget):
 
     def eventFilter(self, obj, event):
         if obj is self._editor:
+            if event.type() in (
+                QEvent.MouseButtonPress,
+                QEvent.MouseButtonDblClick,
+                QEvent.MouseButtonRelease,
+            ):
+                _forward_editor_margin_mouse(obj, event)
+                return True
             if event.type() == QEvent.KeyPress:
                 key = event.key()
                 if key == Qt.Key_Escape:
@@ -2527,6 +2566,13 @@ class SubtitleTimelineCanvas(QWidget):
 
     def eventFilter(self, obj, event):
         if obj is self._editor:
+            if event.type() in (
+                QEvent.MouseButtonPress,
+                QEvent.MouseButtonDblClick,
+                QEvent.MouseButtonRelease,
+            ):
+                _forward_editor_margin_mouse(obj, event)
+                return True
             if event.type() == QEvent.KeyPress:
                 key = event.key()
                 if key == Qt.Key_Escape:
