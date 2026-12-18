@@ -7,20 +7,30 @@
 更新只会替换有变化的文件，不会动 AppData（设置、缓存、模型）和 work-dir。
 """
 
+import html
 import re
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import QProcess, QThread, QTimer, pyqtSignal
-from PyQt5.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout
+from PyQt5.QtCore import QProcess, QThread, QTimer, Qt, pyqtSignal
+from PyQt5.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     BodyLabel,
     FluentIcon as FIF,
     MessageBoxBase,
     ProgressBar,
     PushButton,
+    SmoothScrollArea,
     SubtitleLabel,
-    TextEdit,
+    isDarkTheme,
+    themeColor,
 )
 
 from videocaptioner.core.utils.logger import setup_logger
@@ -39,22 +49,122 @@ from videocaptioner.core.utils.updater import (
 logger = setup_logger("update_dialog")
 
 
-def _clean_release_notes(text: str) -> str:
-    """把 GitHub Release 的简单 Markdown 清理成适合纯文本展示的内容。"""
-    lines = []
-    for raw in (text or "").splitlines():
+def _inline_markdown(text: str, accent: str, code_bg: str) -> str:
+    """转义并高亮行内 Markdown（代码、加粗、链接）。"""
+    out = html.escape(text, quote=False)
+    out = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        lambda m: (
+            f'<span style="color:{accent}; text-decoration:underline;">'
+            f"{m.group(1)}</span>"
+        ),
+        out,
+    )
+    out = re.sub(
+        r"`([^`]+)`",
+        lambda m: (
+            f'<span style="background-color:{code_bg}; color:{accent}; '
+            "padding:1px 4px; border-radius:3px; font-family:Consolas,"
+            f"'Microsoft YaHei';\">{m.group(1)}</span>"
+        ),
+        out,
+    )
+    out = re.sub(
+        r"\*\*(.+?)\*\*",
+        lambda m: (
+            f'<span style="font-weight:700; color:{accent};">'
+            f"{m.group(1)}</span>"
+        ),
+        out,
+    )
+    return out
+
+
+def _notes_to_html(
+    text: str,
+    accent: str,
+    text_color: str,
+    quote_bg: str,
+    code_bg: str,
+) -> str:
+    """把 Release 更新日志渲染成带高亮的富文本 HTML。"""
+    lines = (text or "").splitlines()
+    blocks = []
+    quote_lines = []
+
+    def flush_quote():
+        if not quote_lines:
+            return
+        content = "<br>".join(
+            _inline_markdown(line, accent, code_bg) for line in quote_lines
+        )
+        blocks.append(
+            f'<div style="margin:5px 0; padding:6px 9px; '
+            f"background-color:{quote_bg}; border-left:3px solid {accent}; "
+            f'border-radius:4px; color:{text_color};">{content}</div>'
+        )
+        quote_lines.clear()
+
+    in_code_block = False
+    for raw in lines:
         line = raw.strip()
+        if line.startswith("```"):
+            flush_quote()
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            blocks.append(
+                f'<div style="margin:2px 0; padding:2px 6px; '
+                f"background-color:{code_bg}; color:{accent}; "
+                'font-family:Consolas, \'Microsoft YaHei\'; font-size:12px;">'
+                f"{html.escape(raw, quote=False)}</div>"
+            )
+            continue
+        if line.startswith(">"):
+            quote_lines.append(line.lstrip(">").strip())
+            continue
+        flush_quote()
+        if not line:
+            blocks.append('<div style="height:6px;"></div>')
+            continue
         if line in ("---", "***", "___"):
             continue
-        if line.startswith("#"):
-            line = line.lstrip("#").strip()
-        elif line.startswith(">"):
-            line = line.lstrip(">").strip()
-        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
-        line = re.sub(r"`([^`]+)`", r"\1", line)
-        lines.append(line)
-    cleaned = "\n".join(lines).strip()
-    return re.sub(r"\n{3,}", "\n\n", cleaned)
+        heading = re.match(r"^(#{1,6})\s*(.+)$", line)
+        if heading:
+            level = len(heading.group(1))
+            size = 15 if level <= 2 else 14
+            content = _inline_markdown(
+                heading.group(2), accent, code_bg
+            )
+            blocks.append(
+                f'<div style="margin:6px 0 3px 0; font-size:{size}px; '
+                f'font-weight:700; color:{accent};">{content}</div>'
+            )
+            continue
+        bullet = re.match(r"^[-*+]\s+(.+)$", line)
+        if bullet:
+            content = _inline_markdown(bullet.group(1), accent, code_bg)
+            blocks.append(
+                f'<div style="margin:2px 0 2px 2px;">'
+                f'<span style="color:{accent}; font-weight:700;">●</span>'
+                f"&nbsp;&nbsp;{content}</div>"
+            )
+            continue
+        numbered = re.match(r"^(\d+[.)])\s+(.+)$", line)
+        if numbered:
+            content = _inline_markdown(numbered.group(2), accent, code_bg)
+            blocks.append(
+                f'<div style="margin:2px 0 2px 2px;">'
+                f'<span style="color:{accent}; font-weight:700;">'
+                f"{numbered.group(1)}</span>&nbsp;&nbsp;{content}</div>"
+            )
+            continue
+        blocks.append(
+            f'<div style="margin:2px 0;">'
+            f"{_inline_markdown(line, accent, code_bg)}</div>"
+        )
+    flush_quote()
+    return "".join(blocks)
 
 
 class _CheckReleaseThread(QThread):
@@ -169,11 +279,34 @@ class UpdateDialog(MessageBoxBase):
         self.remote_label.setWordWrap(True)
         layout.addWidget(self.remote_label)
 
-        self.notes_box = TextEdit(self)
-        self.notes_box.setReadOnly(True)
-        self.notes_box.setFixedHeight(110)
-        self.notes_box.setVisible(False)
-        layout.addWidget(self.notes_box)
+        # 更新日志：普通富文本展示 + 高亮样式（不是输入框）
+        self.notes_scroll = SmoothScrollArea(self)
+        self.notes_scroll.setFixedHeight(126)
+        self.notes_scroll.setWidgetResizable(True)
+        self.notes_scroll.setFrameShape(SmoothScrollArea.NoFrame)
+        self.notes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.notes_scroll.enableTransparentBackground()
+        self.notes_scroll.setVisible(False)
+
+        self.notes_container = QWidget()
+        self.notes_container.setObjectName("releaseNotesCard")
+        self.notes_container.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Minimum
+        )
+        notes_layout = QVBoxLayout(self.notes_container)
+        notes_layout.setContentsMargins(12, 8, 10, 8)
+        self.notes_label = QLabel()
+        self.notes_label.setTextFormat(Qt.RichText)
+        self.notes_label.setWordWrap(True)
+        self.notes_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.notes_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.notes_label.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Minimum
+        )
+        self.notes_label.setStyleSheet("background: transparent;")
+        notes_layout.addWidget(self.notes_label)
+        self.notes_scroll.setWidget(self.notes_container)
+        layout.addWidget(self.notes_scroll)
 
         action_row = QHBoxLayout()
         self.check_btn = PushButton(self.tr("重新检查"), self, FIF.SYNC)
@@ -212,6 +345,54 @@ class UpdateDialog(MessageBoxBase):
         # 不让 MessageBoxBase 在点 yes 后自动关闭；更新结束由我们决定
         return False
 
+    def _set_notes(self, text: str):
+        """用高亮富文本展示更新日志；没有内容时隐藏。"""
+        text = (text or "").strip()
+        if not text:
+            self.notes_label.clear()
+            self.notes_scroll.setVisible(False)
+            return
+        if len(text) > 4000:
+            text = text[:4000].rstrip() + "…"
+
+        dark = isDarkTheme()
+        accent = themeColor()
+        accent_hex = accent.name()
+        ar, ag, ab = accent.red(), accent.green(), accent.blue()
+        text_color = "#e8e8e8" if dark else "#2b2b2b"
+        quote_bg = (
+            f"rgba({ar},{ag},{ab},{0.20 if dark else 0.13})"
+        )
+        code_bg = (
+            f"rgba({ar},{ag},{ab},{0.20 if dark else 0.14})"
+        )
+        card_bg = (
+            f"rgba({ar},{ag},{ab},{0.09 if dark else 0.06})"
+        )
+        card_border = (
+            f"rgba({ar},{ag},{ab},{0.28 if dark else 0.22})"
+        )
+        self.notes_container.setStyleSheet(
+            "#releaseNotesCard {"
+            f"background-color: {card_bg};"
+            f"border: 1px solid {card_border};"
+            f"border-left: 3px solid {accent_hex};"
+            "border-radius: 6px;"
+            "}"
+        )
+        body = _notes_to_html(
+            text, accent_hex, text_color, quote_bg, code_bg
+        )
+        title = html.escape(self.tr("更新日志"))
+        self.notes_label.setText(
+            f'<div style="font-size:13px; color:{text_color};">'
+            f'<div style="font-size:12px; font-weight:700; '
+            f'color:{accent_hex}; margin-bottom:4px;">{title}</div>'
+            f"{body}</div>"
+        )
+        self.notes_scroll.setVisible(True)
+        self.notes_scroll.verticalScrollBar().setValue(0)
+
     # ------------------------------------------------------------ 状态清理
     def _checking(self) -> bool:
         return (
@@ -239,8 +420,7 @@ class UpdateDialog(MessageBoxBase):
         self.zip_path = ""
         self._restart_ready = False
         self.remote_label.setText(self.tr("正在检查 GitHub 最新版本…"))
-        self.notes_box.clear()
-        self.notes_box.setVisible(False)
+        self._set_notes("")
         self.info_label.setText("")
         self.status_label.setText("")
         self.progress_bar.setVisible(False)
@@ -281,15 +461,7 @@ class UpdateDialog(MessageBoxBase):
                 f"更新包：{release.asset_name}（{size_text}）"
             )
         )
-        notes = _clean_release_notes(release.notes)
-        if notes:
-            if len(notes) > 1500:
-                notes = notes[:1500].rstrip() + "…"
-            self.notes_box.setPlainText(self.tr("更新说明：\n") + notes)
-            self.notes_box.setVisible(True)
-        else:
-            self.notes_box.clear()
-            self.notes_box.setVisible(False)
+        self._set_notes(release.notes)
 
         if release_is_newer(release.version):
             self.mode = "remote"
@@ -336,9 +508,9 @@ class UpdateDialog(MessageBoxBase):
             self.tr(
                 f"本地更新包版本：{manifest.version}\n"
                 f"包含 {len(manifest.files)} 个文件"
-                + (f"\n说明：{manifest.notes}" if manifest.notes else "")
             )
         )
+        self._set_notes(manifest.notes)
         self.status_label.setText("")
         self.yesButton.setText(self.tr("开始更新"))
         self.yesButton.setEnabled(True)
