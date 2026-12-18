@@ -34,6 +34,7 @@ from PyQt5.QtCore import (
     QItemSelectionModel,
     QObject,
     QPoint,
+    QPointF,
     QProcess,
     QRect,
     QRectF,
@@ -51,6 +52,7 @@ from PyQt5.QtGui import (
     QFont,
     QFontMetrics,
     QKeySequence,
+    QMouseEvent,
     QPainter,
     QPalette,
     QPen,
@@ -620,10 +622,37 @@ class SubtitleTextDelegate(UnifiedTableItemDelegate):
     def updateEditorGeometry(self, editor, option, index):
         rect = self.page.table.visualRect(index)
         if rect.isValid():
-            # 与单元格严丝合缝，看起来就是直接在表格里改字。
-            editor.setGeometry(rect.adjusted(2, 1, -2, -1))
+            # 与单元格严丝合缝，覆盖整个单元格；否则点到 1~2px 缝隙会落到表格上，
+            # 触发结束编辑，只能重新双击。
+            editor.setGeometry(rect)
 
     def eventFilter(self, obj, event):
+        # 编辑框样式带内边距，QPlainTextEdit 的 viewport 比整个编辑框小；
+        # 点在左侧/顶部内边距时事件会发给编辑框本身并冒泡到表格，导致直接退出编辑。
+        # 这里把落在内边距里的鼠标事件映射进 viewport，光标能正常定位，编辑不中断。
+        if isinstance(obj, QPlainTextEdit) and event.type() in (
+            QEvent.MouseButtonPress,
+            QEvent.MouseButtonDblClick,
+            QEvent.MouseButtonRelease,
+        ):
+            try:
+                vp = obj.viewport()
+                local = vp.mapFrom(obj, event.pos())
+                x = max(0, min(max(0, vp.width() - 1), local.x()))
+                y = max(0, min(max(0, vp.height() - 1), local.y()))
+                forwarded = QMouseEvent(
+                    event.type(),
+                    QPointF(x, y),
+                    Qt.LeftButton,
+                    Qt.LeftButton
+                    if event.type() != QEvent.MouseButtonRelease
+                    else Qt.NoButton,
+                    event.modifiers(),
+                )
+                QApplication.sendEvent(vp, forwarded)
+            except Exception:
+                pass
+            return True
         if event.type() == QEvent.KeyPress:
             key = event.key()
             mods = event.modifiers()
