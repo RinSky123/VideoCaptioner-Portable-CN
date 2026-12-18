@@ -6273,7 +6273,14 @@ class SubtitleInspectorPage(QWidget):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.MouseButtonPress:
             try:
-                if event.button() == Qt.LeftButton:
+                # 应用级事件过滤器在 Windows 上会先收到 QWindow 级别的鼠标事件；
+                # 此时 obj 不是 QWidget，无法判断点击的是不是编辑框内部，
+                # 如果直接清焦点会把正在编辑的单元格/波形字幕框立刻关掉。
+                # 只处理已经派发到具体 QWidget 的事件。
+                if (
+                    event.button() == Qt.LeftButton
+                    and isinstance(obj, QWidget)
+                ):
                     self._release_text_focus_for_click(obj)
             except Exception:
                 pass
