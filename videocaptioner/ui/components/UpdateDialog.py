@@ -7,6 +7,7 @@
 更新只会替换有变化的文件，不会动 AppData（设置、缓存、模型）和 work-dir。
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -36,6 +37,24 @@ from videocaptioner.core.utils.updater import (
 )
 
 logger = setup_logger("update_dialog")
+
+
+def _clean_release_notes(text: str) -> str:
+    """把 GitHub Release 的简单 Markdown 清理成适合纯文本展示的内容。"""
+    lines = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line in ("---", "***", "___"):
+            continue
+        if line.startswith("#"):
+            line = line.lstrip("#").strip()
+        elif line.startswith(">"):
+            line = line.lstrip(">").strip()
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        line = re.sub(r"`([^`]+)`", r"\1", line)
+        lines.append(line)
+    cleaned = "\n".join(lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
 
 
 class _CheckReleaseThread(QThread):
@@ -262,7 +281,7 @@ class UpdateDialog(MessageBoxBase):
                 f"更新包：{release.asset_name}（{size_text}）"
             )
         )
-        notes = (release.notes or "").strip()
+        notes = _clean_release_notes(release.notes)
         if notes:
             if len(notes) > 1500:
                 notes = notes[:1500].rstrip() + "…"
