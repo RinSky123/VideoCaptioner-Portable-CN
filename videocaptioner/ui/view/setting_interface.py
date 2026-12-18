@@ -1,5 +1,3 @@
-import webbrowser
-
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import QFileDialog, QLabel, QWidget
@@ -25,7 +23,6 @@ from videocaptioner.config import AUTHOR, HELP_URL, VERSION, YEAR
 
 # 本优化版仓库（反馈、更新都指向这里）
 PORTABLE_REPO_URL = "https://github.com/RinSky123/VideoCaptioner-Portable-CN"
-PORTABLE_RELEASE_URL = PORTABLE_REPO_URL + "/releases"
 # 上游原项目
 UPSTREAM_REPO_URL = "https://github.com/WEIFENG2333/VideoCaptioner"
 from videocaptioner.core.constant import (
@@ -301,18 +298,6 @@ class SettingInterface(ScrollArea):
             self.aboutGroup,
         )
 
-        # 便携版专用：应用增量更新包，只替换变化的文件
-        self.portableUpdateCard = PrimaryPushSettingCard(
-            self.tr("检查并下载更新"),
-            FIF.DOWNLOAD,
-            self.tr("增量更新"),
-            self.tr(
-                "从 GitHub 直接下载最新轻量更新包并安装，也可选择本地更新包；"
-                "不会重新解压、不会丢设置、不用重下模型"
-            ),
-            self.aboutGroup,
-        )
-
         # 添加卡片到对应的组
         self.translateGroup.addSettingCard(self.subtitleCorrectCard)
         self.translateGroup.addSettingCard(self.subtitleTranslateCard)
@@ -336,7 +321,6 @@ class SettingInterface(ScrollArea):
         self.aboutGroup.addSettingCard(self.helpCard)
         self.aboutGroup.addSettingCard(self.feedbackCard)
         self.aboutGroup.addSettingCard(self.upstreamCard)
-        self.aboutGroup.addSettingCard(self.portableUpdateCard)
         self.aboutGroup.addSettingCard(self.aboutCard)
 
     def __createLLMServiceCards(self):
@@ -780,7 +764,6 @@ class SettingInterface(ScrollArea):
 
         # 关于
         self.aboutCard.clicked.connect(self.checkUpdate)
-        self.portableUpdateCard.clicked.connect(self.openPortableUpdate)
 
         # 全局 signalBus
         self.transcribeModelCard.comboBox.currentTextChanged.connect(
