@@ -395,3 +395,221 @@ def pending_restart_needed(zip_manifest: UpdateManifest) -> bool:
         if item.path.lower().endswith((".exe", ".dll", ".pyd")):
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# GitHub Releases 远程更新源
+# ---------------------------------------------------------------------------
+
+GITHUB_REPO = "RinSky123/VideoCaptioner-Portable-CN"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
+GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
+
+
+@dataclass
+class UpdateRelease:
+    tag: str
+    title: str
+    notes: str
+    prerelease: bool
+    published_at: str
+    version: str
+    asset_name: str
+    download_url: str
+    size: int
+
+
+def _version_key(version: str) -> tuple:
+    return tuple(int(part) for part in re.findall(r"\d+", version or ""))
+
+
+def release_is_newer(version: str, current: Optional[str] = None) -> bool:
+    current = current or app_version()
+    return _version_key(version) > _version_key(current)
+
+
+def _asset_version(name: str) -> str:
+    stem = name[:-4] if name.lower().endswith(".zip") else name
+    match = re.match(r"VideoCaptioner-(.+)-Update$", stem, re.I)
+    return match.group(1) if match else ""
+
+
+def fetch_latest_github_release(timeout: float = 15.0) -> UpdateRelease:
+    """查询 GitHub Releases，返回最新一个带头增量更新包的发布。"""
+    try:
+        import requests
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"缺少网络请求库：{exc}") from exc
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "VideoCaptioner-Portable-CN-Updater",
+    }
+    try:
+        response = requests.get(
+            GITHUB_RELEASES_API,
+            params={"per_page": 30},
+            headers=headers,
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"连接 GitHub 失败：{exc}") from exc
+
+    if response.status_code == 403:
+        raise RuntimeError(
+            "GitHub API 访问受限（HTTP 403，可能是请求过于频繁），请稍后重试"
+        )
+    if response.status_code == 404:
+        raise RuntimeError("找不到 GitHub 仓库或 Releases（HTTP 404）")
+    if response.status_code != 200:
+        raise RuntimeError(f"GitHub 返回错误：HTTP {response.status_code}")
+    try:
+        releases = response.json()
+    except ValueError as exc:
+        raise RuntimeError("GitHub 返回的数据格式异常") from exc
+    if not isinstance(releases, list):
+        raise RuntimeError("GitHub Releases 数据格式异常")
+
+    for item in releases:
+        if not isinstance(item, dict) or item.get("draft"):
+            continue
+        assets = item.get("assets") or []
+        best = None
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            url = str(asset.get("browser_download_url") or "")
+            lower = name.lower()
+            if not url or not lower.endswith(".zip"):
+                continue
+            if lower.endswith("-update.zip"):
+                score = 2
+            elif lower == "update.zip":
+                score = 1
+            else:
+                continue
+            if best is None or score > best[0]:
+                best = (score, name, url, asset)
+        if best is None:
+            continue
+
+        _score, asset_name, download_url, asset = best
+        tag = str(item.get("tag_name") or "")
+        version = _asset_version(asset_name) or tag.lstrip("v")
+        if version.lower().endswith("-portable-cn"):
+            version = version[: -len("-portable-cn")]
+        return UpdateRelease(
+            tag=tag,
+            title=str(item.get("name") or tag),
+            notes=str(item.get("body") or ""),
+            prerelease=bool(item.get("prerelease")),
+            published_at=str(item.get("published_at") or ""),
+            version=version,
+            asset_name=asset_name,
+            download_url=download_url,
+            size=int(asset.get("size") or 0),
+        )
+
+    raise RuntimeError("GitHub 上没有找到可用的增量更新包")
+
+
+def download_update_asset(
+    release: UpdateRelease,
+    dest_dir: Optional[Path] = None,
+    progress: Optional[Callable[[str, int], None]] = None,
+) -> Path:
+    """下载 GitHub Release 里的增量更新包到缓存目录。"""
+    try:
+        import requests
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"缺少网络请求库：{exc}") from exc
+
+    if dest_dir is None:
+        try:
+            from videocaptioner.config import CACHE_PATH
+
+            dest_dir = Path(CACHE_PATH) / "updates"
+        except Exception:
+            dest_dir = Path(tempfile.gettempdir()) / "VideoCaptioner-updates"
+    folder = Path(dest_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / release.asset_name
+
+    if (
+        dest.is_file()
+        and release.size > 0
+        and dest.stat().st_size == release.size
+    ):
+        if progress:
+            progress(f"已找到下载缓存：{dest.name}", 100)
+        return dest
+
+    temp = dest.with_name(dest.name + ".part")
+    headers = {
+        "Accept": "application/octet-stream",
+        "User-Agent": "VideoCaptioner-Portable-CN-Updater",
+    }
+    try:
+        if progress:
+            progress("正在连接 GitHub 下载更新包…", 0)
+        with requests.get(
+            release.download_url,
+            headers=headers,
+            stream=True,
+            timeout=(15, 120),
+        ) as response:
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"下载更新包失败：HTTP {response.status_code}"
+                )
+            total = int(
+                response.headers.get("Content-Length")
+                or release.size
+                or 0
+            )
+            downloaded = 0
+            last_percent = -1
+            with open(temp, "wb") as fh:
+                for chunk in response.iter_content(1024 * 1024):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress:
+                        percent = (
+                            int(downloaded * 100 / total)
+                            if total > 0
+                            else -1
+                        )
+                        if percent != last_percent:
+                            last_percent = percent
+                            total_text = (
+                                f" / {total / 1024 / 1024:.1f} MB"
+                                if total > 0
+                                else ""
+                            )
+                            progress(
+                                f"正在下载更新包：{downloaded / 1024 / 1024:.1f} MB"
+                                + total_text,
+                                percent,
+                            )
+        if temp.stat().st_size <= 0:
+            raise RuntimeError("下载的更新包为空文件")
+        if release.size and temp.stat().st_size != release.size:
+            raise RuntimeError(
+                "下载文件大小不一致（可能网络中断），请重试"
+            )
+        os.replace(temp, dest)
+        if progress:
+            progress("更新包下载完成", 100)
+        return dest
+    except Exception as exc:  # noqa: BLE001
+        try:
+            if temp.exists():
+                temp.unlink()
+        except Exception:
+            pass
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError(f"下载更新包失败：{exc}") from exc

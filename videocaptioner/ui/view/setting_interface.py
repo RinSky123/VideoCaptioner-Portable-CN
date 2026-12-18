@@ -303,11 +303,12 @@ class SettingInterface(ScrollArea):
 
         # 便携版专用：应用增量更新包，只替换变化的文件
         self.portableUpdateCard = PrimaryPushSettingCard(
-            self.tr("应用更新包"),
+            self.tr("检查并下载更新"),
             FIF.DOWNLOAD,
             self.tr("增量更新"),
             self.tr(
-                "选择更新包即可升级，不会重新解压、不会丢设置、不用重下模型"
+                "从 GitHub 直接下载最新轻量更新包并安装，也可选择本地更新包；"
+                "不会重新解压、不会丢设置、不用重下模型"
             ),
             self.aboutGroup,
         )
@@ -927,14 +928,14 @@ class SettingInterface(ScrollArea):
             )
 
     def checkUpdate(self):
-        """检查更新 → 打开本优化版的 Releases 页面。"""
-        webbrowser.open(PORTABLE_RELEASE_URL)
+        """检查更新 → 打开 GitHub 更新对话框。"""
+        self.openPortableUpdate()
 
     def openPortableUpdate(self):
-        """打开增量更新对话框。"""
+        """打开增量更新对话框（自动检查 GitHub 最新更新包）。"""
         from videocaptioner.ui.components.UpdateDialog import UpdateDialog
 
-        dialog = UpdateDialog(self.window())
+        dialog = UpdateDialog(self.window(), auto_check=True)
         dialog.exec_()
 
     def __onLLMServiceChanged(self, service):
