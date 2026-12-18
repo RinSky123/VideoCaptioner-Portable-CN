@@ -26,10 +26,7 @@ from videocaptioner.core.translate.types import TargetLanguage, TranslatorType
 from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.sentence_refine import (
-    build_translation_spheres,
-    collapse_segments_by_translation,
     normalize_sentences,
-    rebuild_from_spheres,
 )
 from videocaptioner.core.utils.silence_refine import (
     refine_timestamps_with_silence,
@@ -286,49 +283,12 @@ class SubtitleThread(QThread):
                 )
                 self.translator = translator
 
-                from videocaptioner.core.translate.llm_translator import (
-                    LLMTranslator,
-                )
-
-                translated = None
-                if getattr(translator, "is_reflect", False):
-                    translated = translator.translate_subtitle(asr_data)
-                elif type(translator) is LLMTranslator and not asr_data.is_word_timestamp():
-                    # 先把相邻碎片拼成语义球再翻译：整句一次送达，命中率高、
-                    # 少走整块重试；翻译完再按原碎片顺序对齐回去，时间轴不变。
-                    # '<|>' 只是内部标记，写回前会清掉
-                    spheres, spans = build_translation_spheres(asr_data)
-                    spheres_res = translator.translate_subtitle(spheres)
-                    texts = [s.translated_text or "" for s in spheres_res.segments]
-                    translated = rebuild_from_spheres(asr_data, spans, texts)
-                if translated is None:
-                    translated = translator.translate_subtitle(asr_data)
-                # 后半段的静音吸附/断句不变，照常执行
-                self._spheres_rebuilt = (
-                    len(translated.segments) == len(asr_data.segments)
-                    and any(s.translated_text for s in translated.segments)
-                )
+                # 翻译器内部已经负责语义球（按原碎片标记拆分，逐条对齐回原字幕）；
+                # 这里如果再用 build_translation_spheres 包一层，原文里的 <|>
+                # 标记会被普通翻译提示词忽略，随后按字符比例硬切译文，导致
+                # 译文跨句错位/半句被拆出去。一次交给 translator 即可。
+                translated = translator.translate_subtitle(asr_data)
                 asr_data = translated
-
-                # 同一句被拆成几个碎片的译文先并回一条（必须在去标点之前，
-                # 否则句末标点被删掉后无法判断哪些片段属于同一句）。
-                line_limit = (
-                    subtitle_config.max_word_count_cjk
-                    if subtitle_config.target_language
-                    in _CJK_TARGET_LANGUAGES
-                    else subtitle_config.max_word_count_english
-                )
-                collapsed = self._safe_step(
-                    "合并同句",
-                    lambda: collapse_segments_by_translation(
-                        asr_data, line_limit
-                    ),
-                )
-                if (
-                    collapsed is not None
-                    and len(collapsed.segments) != len(asr_data.segments)
-                ):
-                    asr_data = collapsed
 
                 # 移除末尾标点符号（可在字幕设置里关掉）
                 if subtitle_config.remove_punctuation:
