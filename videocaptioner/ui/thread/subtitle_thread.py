@@ -28,11 +28,6 @@ from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.sentence_refine import (
     normalize_sentences,
 )
-from videocaptioner.core.utils.silence_refine import (
-    refine_timestamps_with_silence,
-    snap_timestamps_to_speech,
-)
-from videocaptioner.core.utils.video_utils import get_media_duration_ms
 
 # 译文是中日韩文字时，合并上限按“字”算，其余语言按“词”算
 _CJK_TARGET_LANGUAGES = {
@@ -170,35 +165,7 @@ class SubtitleThread(QThread):
                 asr_data.drop_trailing_repeats()
             self.cancel_token.check()
 
-            # 用视频里的真实停顿修正时间轴。
-            # 有些长音频 ASR 会返回一条跨越多处静音的大片段，文本其实是
-            # 好几句；只按字数估算会横跨静音，字幕和声音对不上。
-            if (
-                not preserve_timing
-                and self.task.video_path
-                and not asr_data.is_word_timestamp()
-            ):
-                # 修正前先按标点切成完整句子，避免一条长句被静音/字数
-                # 拆成跨句的碎片，导致文字和时间对不上。
-                asr_data = self._maybe_normalize(subtitle_config, asr_data)
-                self.progress.emit(1, self.tr("分析音频停顿…"))
-                try:
-                    refined = refine_timestamps_with_silence(
-                        asr_data,
-                        self.task.video_path,
-                        min_silence_ms=subtitle_config.speaker_gap_ms,
-                        cancel_token=self.cancel_token,
-                        audio_track_index=getattr(
-                            self.task, "selected_audio_track_index", 0
-                        ),
-                    )
-                    if refined is not asr_data:
-                        asr_data = refined
-                        self.update_all.emit(asr_data.to_json())
-                except CancelledError:
-                    raise
-                except Exception as e:
-                    logger.warning("时间轴修正失败，继续使用原时间轴：%s", e)
+            # 时间轴已在转录阶段处理完毕，这里不再做音频停顿分析/时间轴修正。
 
             # 是否要做断句：
             # - 用户开了「字幕分割」→ 做（走大模型）
@@ -317,44 +284,8 @@ class SubtitleThread(QThread):
 
             self.cancel_token.check()
 
-            # 4.5 根据静音校正边界，再裁重叠、修正零时长。
-            # 一键 FasterWhisper 已经使用词级时间戳：严格信任词级边界，
-            # 不再用静音检测二次移动，避免背景音乐被误判后推前/拖后。
-            strict_word_timing = bool(
-                getattr(self.task, "source_word_timestamps", False)
-            )
-            if strict_word_timing:
-                logger.info("词级时间戳模式：跳过静音边界吸附，保留模型原始时间")
-            if (
-                self.task.video_path
-                and not strict_word_timing
-                and not preserve_timing
-            ):
-                snapped = self._safe_step(
-                    "静音吸附",
-                    lambda: snap_timestamps_to_speech(
-                        asr_data,
-                        self.task.video_path,
-                        min_silence_ms=min(300, subtitle_config.speaker_gap_ms),
-                        cancel_token=self.cancel_token,
-                        audio_track_index=getattr(
-                            self.task, "selected_audio_track_index", 0
-                        ),
-                        pad_ms=250,
-                    ),
-                )
-                if snapped is not None:
-                    asr_data = snapped
-            if not preserve_timing:
-                self._safe_step("时间轴修正", asr_data.enforce_timing)
-            # 字幕不能比视频长：片尾静音/重复台词常把最后一句推到屏外
-            if self.task.video_path and not preserve_timing:
-                duration_ms = get_media_duration_ms(self.task.video_path)
-                if duration_ms:
-                    self._safe_step(
-                        "片长裁剪",
-                        lambda: asr_data.clamp_to_duration(duration_ms),
-                    )
+            # 时间轴处理属于转录阶段，这里只负责字幕断句/优化/翻译与保存，
+            # 不再二次吸附静音、裁剪或整理时间轴。
             self.update_all.emit(asr_data.to_json())
 
             # 5. 保存字幕（统一 SRT，文件名带语言标注）

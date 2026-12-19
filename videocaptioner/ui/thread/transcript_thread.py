@@ -141,9 +141,9 @@ class TranscriptThread(QThread):
                 cancel_token=self.cancel_token,
             )
 
-            # 单独转录时用真实停顿收紧边界；一键/批量流程留到
-            # SubtitleThread 里统一处理，避免重复分析。
-            if not self.task.need_next_task and not asr_data.is_word_timestamp():
+            # 时间轴整理全部在转录阶段完成（单独转录、一键任务都一样）：
+            # 用真实停顿收紧边界，后面字幕流程不再改动时间轴。
+            if not asr_data.is_word_timestamp():
                 self.progress.emit(85, self.tr("分析音频停顿…"))
                 try:
                     asr_data = refine_timestamps_with_silence(
