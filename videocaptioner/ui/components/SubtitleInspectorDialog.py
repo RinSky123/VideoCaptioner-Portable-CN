@@ -39,6 +39,7 @@ from PyQt5.QtCore import (
     QRect,
     QRectF,
     QSettings,
+    QSize,
     Qt,
     QThread,
     QTimer,
@@ -73,6 +74,7 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidgetItem,
     QPlainTextEdit,
     QScrollArea,
     QScrollBar,
@@ -103,6 +105,7 @@ from qfluentwidgets import (
     TitleLabel,
     isDarkTheme,
 )
+from qfluentwidgets import ListWidget as _FluentListWidget
 
 from videocaptioner.config import CACHE_PATH
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
@@ -122,6 +125,7 @@ from videocaptioner.ui.components.SpinBoxSettingCard import (
     SpinBoxSettingCard,
 )
 from videocaptioner.core.utils.text_utils import count_words
+from videocaptioner.core.utils.platform_words import PlatformWordsScanner
 from videocaptioner.core.utils.video_utils import (
     get_media_duration_ms,
     get_video_fps,
@@ -3427,6 +3431,7 @@ class SubtitleInspectorPage(QWidget):
         # 不用每帧把几千条字幕全扫一遍。
         self._play_seg_index = -1
         self._highlighted_rows = set()
+        self._banned_hits_by_row = {}
         # 多轨校对：双语（原文+译文）/ 参考轨（主轨+第二份只读字幕）
         try:
             self._multitrack = bool(cfg.inspector_multitrack.value)
@@ -3983,6 +3988,18 @@ class SubtitleInspectorPage(QWidget):
         )
         search_row.addWidget(self.semantic_split_button)
 
+        self.banned_button = PushButton(
+            self.tr("违禁词"), self, icon=FIF.FLAG
+        )
+        self.banned_button.setToolTip(
+            self.tr(
+                "检查字幕中的 YouTube / TikTok 违禁与风险词"
+                "（支持英语、德语、法语、日语、西班牙语等）"
+            )
+        )
+        self.banned_button.clicked.connect(self.check_banned_words)
+        search_row.addWidget(self.banned_button)
+
         self.undo_button = PushButton(self.tr("撤销"), self, icon=FIF.RETURN)
         self.undo_button.clicked.connect(self.undo)
         search_row.addWidget(self.undo_button)
@@ -4406,6 +4423,7 @@ class SubtitleInspectorPage(QWidget):
 
     def _load_data(self):
         self._highlighted_rows = set()
+        self._banned_hits_by_row = {}
         self._play_seg_index = -1
         self._syncing = True
         self.table.setRowCount(len(self.segments))
@@ -4552,6 +4570,7 @@ class SubtitleInspectorPage(QWidget):
                 )
             self.table.setItem(row, 4, second_item)
         self._fit_row_height(row)
+        self._reset_row_style(row)
 
     def _fit_row_height(self, row: int):
         """按文本实际换行行数撑高行，避免两行字幕被压掉。"""
@@ -5842,6 +5861,17 @@ class SubtitleInspectorPage(QWidget):
             except Exception:
                 pass
 
+    def _banned_tooltip(self, hits) -> str:
+        labels = []
+        for hit in hits:
+            label = f"{hit.matched}（{hit.categories_text}）"
+            if label not in labels:
+                labels.append(label)
+        shown = "；".join(labels[:8])
+        if len(labels) > 8:
+            shown += self.tr(" 等 {0} 处").format(len(labels))
+        return self.tr("违禁词：") + shown
+
     def _reset_row_style(self, row: int):
         if not (0 <= row < self.table.rowCount()):
             return
@@ -5850,15 +5880,41 @@ class SubtitleInspectorPage(QWidget):
             overlong = (
                 count_words(self.segments[row].text or "") > self.line_limit
             )
+        banned = getattr(self, "_banned_hits_by_row", {}).get(row)
         for col in range(self.table.columnCount()):
             item = self.table.item(row, col)
             if item is None:
                 continue
             item.setData(Qt.BackgroundRole, None)
-            if col == 3 and overlong:
-                item.setForeground(QColor("#F0A020"))
-            else:
-                item.setData(Qt.ForegroundRole, None)
+            item.setData(Qt.ForegroundRole, None)
+        if banned:
+            bg = QBrush(QColor(255, 82, 82, 42))
+            for col in range(self.table.columnCount()):
+                item = self.table.item(row, col)
+                if item is not None:
+                    item.setBackground(bg)
+            for col in (3, 4):
+                item = self.table.item(row, col)
+                if item is not None:
+                    item.setForeground(QColor("#FF6B6B"))
+            text_item = self.table.item(row, 3)
+            if text_item is not None:
+                text_item.setToolTip(self._banned_tooltip(banned))
+            return
+        if overlong:
+            text_item = self.table.item(row, 3)
+            if text_item is not None:
+                text_item.setForeground(QColor("#F0A020"))
+                text_item.setToolTip(
+                    self.tr("超出单行上限：{0}/{1}").format(
+                        count_words(self.segments[row].text or ""),
+                        self.line_limit,
+                    )
+                )
+        else:
+            text_item = self.table.item(row, 3)
+            if text_item is not None:
+                text_item.setToolTip("")
 
     def _highlight_rows(self, rows):
         """选中行整行绿色；只改动差集，播放跟随时不重刷整张表。"""
@@ -6079,6 +6135,9 @@ class SubtitleInspectorPage(QWidget):
                 cursor.insertText(display)
         self._syncing = False
         self._overlay_current = None
+        # 文本被改动后，该行旧的违禁词标记不再准确，先清掉
+        if row in getattr(self, "_banned_hits_by_row", {}):
+            self._banned_hits_by_row.pop(row, None)
         self._refresh_row_meta(row)
         self._fit_row_height(row)
         self._update_multitrack_lines()
@@ -6098,21 +6157,13 @@ class SubtitleInspectorPage(QWidget):
         )
         count = count_words(seg.text or "")
         self.table.item(row, 2).setText(str(count))
-        text_item = self.table.item(row, 3)
-        if count > self.line_limit:
-            text_item.setForeground(QColor("#F0A020"))
-            text_item.setToolTip(
-                self.tr("超出单行上限：{0}/{1}").format(count, self.line_limit)
-            )
-        else:
-            text_item.setData(Qt.ForegroundRole, None)
-            text_item.setToolTip("")
         if self._multitrack:
             second_item = self.table.item(row, 4)
             if second_item is not None:
                 second_item.setText(
                     self._second_line_text(seg).replace("\n", " ")
                 )
+        self._reset_row_style(row)
         self._syncing = False
 
     def _on_wave_view_changed(self, start_ms: int, span_ms: int):
@@ -6202,6 +6253,72 @@ class SubtitleInspectorPage(QWidget):
             )
         else:
             self.overlong_label.setText("")
+
+    def check_banned_words(self):
+        """检查 YouTube / TikTok 违禁与风险词，并高亮命中的字幕行。"""
+        if not self.segments:
+            InfoBar.info(
+                self.tr("违禁词检查"),
+                self.tr("当前没有字幕可检查"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        scanner = PlatformWordsScanner()
+        if not scanner.available:
+            InfoBar.warning(
+                self.tr("违禁词检查"),
+                self.tr("未找到违禁词词库文件"),
+                duration=5000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        hits_by_row = {}
+        all_hits = []
+        for row, seg in enumerate(self.segments):
+            pieces = []
+            if (seg.text or "").strip():
+                pieces.append(seg.text)
+            if (seg.translated_text or "").strip():
+                pieces.append(seg.translated_text)
+            row_hits = scanner.scan_row(row, "\n".join(pieces))
+            if row_hits:
+                hits_by_row[row] = row_hits
+                all_hits.extend(row_hits)
+
+        self._banned_hits_by_row = hits_by_row
+        for row in range(self.table.rowCount()):
+            if row not in getattr(self, "_highlighted_rows", set()):
+                self._reset_row_style(row)
+        for row, row_hits in hits_by_row.items():
+            item = self.table.item(row, 3)
+            if item is not None:
+                item.setToolTip(self._banned_tooltip(row_hits))
+
+        if not all_hits:
+            InfoBar.success(
+                self.tr("违禁词检查"),
+                self.tr("未发现常见 YouTube / TikTok 违禁或风险词"),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        InfoBar.warning(
+            self.tr("违禁词检查"),
+            self.tr("发现 {0} 条字幕含风险词，已高亮标记").format(
+                len(hits_by_row)
+            ),
+            duration=5000,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+        dialog = BannedWordsDialog(all_hits, self.segments, self)
+        dialog.exec_()
 
     # --------------------------------------------------------------- 编辑操作
     def _handle_app_key(self, event) -> bool:
@@ -6401,6 +6518,7 @@ class SubtitleInspectorPage(QWidget):
         delete_action = add(delete_text, FIF.DELETE)
         menu.addSeparator()
         translate_action = add(self.tr("翻译…"))
+        banned_action = add(self.tr("检查违禁词"), FIF.FLAG)
 
         play_action.triggered.connect(lambda: run(lambda: self.play_row(index)))
         above_action.triggered.connect(
@@ -6423,6 +6541,9 @@ class SubtitleInspectorPage(QWidget):
         )
         translate_action.triggered.connect(
             lambda: run(lambda: self.translate_row(index, global_pos))
+        )
+        banned_action.triggered.connect(
+            lambda: run(self.check_banned_words)
         )
         merge_prev_action.setEnabled(index > 0)
         merge_next_action.setEnabled(index + 1 < len(self.segments))
@@ -6691,6 +6812,7 @@ class SubtitleInspectorPage(QWidget):
         self._syncing = False
         self._overlay_current = None
         self._highlighted_rows = set()
+        self._banned_hits_by_row = {}
         self._play_seg_index = -1
         QTimer.singleShot(0, self._fit_all_rows)
         self.waveform.set_segments(self.segments)
@@ -7961,6 +8083,71 @@ class SubtitleInspectorPage(QWidget):
             self.table_pane.setVisible(True)
             self.video_pane.setVisible(True)
             self.splitter.setSizes([0, 780, 520])
+
+
+class BannedWordsDialog(MessageBoxBase):
+    """YouTube / TikTok 违禁词检查结果列表。"""
+
+    _SEVERITY_LABELS = {"high": "高", "medium": "中", "low": "低"}
+
+    def __init__(self, hits, segments, parent=None):
+        super().__init__(parent)
+        self._hits = hits
+        self._segments = segments
+        self._parent_page = parent
+
+        title = BodyLabel(
+            self.tr("YouTube / TikTok 违禁词检查结果"), self
+        )
+        rows_count = len({hit.row for hit in hits})
+        summary = CaptionLabel(
+            self.tr(
+                "共发现 {0} 条字幕、{1} 处风险词。点击条目可定位到对应字幕；"
+                "词库为常见风险词参考，平台审核以官方为准。"
+            ).format(rows_count, len(hits)),
+            self,
+        )
+        summary.setWordWrap(True)
+        summary.setStyleSheet("color: rgba(128,128,128,0.9);")
+
+        self.list = _FluentListWidget(self)
+        self.list.setMinimumHeight(280)
+        self.list.setMaximumHeight(360)
+        self.list.setWordWrap(True)
+        for hit in hits:
+            row = hit.row
+            time_text = ""
+            if 0 <= row < len(segments):
+                time_text = _format_ms(segments[row].start_time)
+            severity = self._SEVERITY_LABELS.get(hit.severity, hit.severity)
+            snippet = (hit.snippet or "").replace("\n", " ")
+            text = (
+                f"第 {row + 1} 条 · {time_text} · "
+                f"[{severity}] {hit.matched} · {hit.categories_text}\n"
+                f"{hit.families_text} · {snippet}"
+            )
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, row)
+            item.setSizeHint(QSize(0, 54))
+            item.setToolTip(self.tr("点击定位到第 {0} 条字幕").format(row + 1))
+            self.list.addItem(item)
+        self.list.itemClicked.connect(self._on_item_clicked)
+
+        self.viewLayout.addWidget(title)
+        self.viewLayout.addWidget(summary)
+        self.viewLayout.addWidget(self.list)
+        self.widget.setMinimumWidth(720)
+        self.yesButton.setText(self.tr("关闭"))
+        self.cancelButton.hide()
+
+    def _on_item_clicked(self, item):
+        row = item.data(Qt.UserRole)
+        if self._parent_page is not None and isinstance(row, int):
+            try:
+                self._parent_page.select_row(row)
+            except Exception:
+                pass
+        self.done(QDialog.Accepted)
 
 
 class SemanticSplitDialog(MessageBoxBase):
