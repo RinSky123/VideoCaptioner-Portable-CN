@@ -246,10 +246,13 @@ def _split_balanced_clause(
     return [left, right]
 
 
+_LONG_TEXT_PUNCT = set("，,、；;：:。！？!?…—–")
+
+
 def _split_long_text(
     text: str, max_cjk: int, max_english: int
 ) -> List[str]:
-    """超长单句再拆小；英文只在词边界拆，绝不切断单词。"""
+    """超长单句只在标点处拆小；没有标点就保持整句，绝不按字数硬切。"""
     text = text.strip()
     if not text:
         return []
@@ -265,45 +268,44 @@ def _split_long_text(
     if is_mainly_cjk(text):
         if len(text) <= max_cjk:
             return [text]
-        pos = _safe_cjk_split(text)
+        candidates = [
+            index + 1
+            for index, char in enumerate(text[:-1])
+            if char in _LONG_TEXT_PUNCT
+        ]
+        if not candidates:
+            return [text]
+        middle = len(text) // 2
+        pos = min(candidates, key=lambda item: abs(item - middle))
+        left = text[:pos].strip()
+        right = text[pos:].strip()
+        if not left or not right:
+            return [text]
         return (
-            _split_long_text(text[:pos].strip(), max_cjk, max_english)
-            + _split_long_text(text[pos:].strip(), max_cjk, max_english)
+            _split_long_text(left, max_cjk, max_english)
+            + _split_long_text(right, max_cjk, max_english)
         )
 
     words = text.split()
     if len(words) <= max_english:
         return [text]
 
-    middle = len(words) // 2
-    scored: List[tuple] = []  # (切分点/下一行起点, 额外代价)
-
-    def add(pos: int, penalty: int) -> None:
-        if 0 < pos < len(words) - 1:
-            scored.append((pos, penalty))
-
-    for index, word in enumerate(words[:-1]):
-        if word and word[-1] in _CLAUSE_CHARS:
-            add(index + 1, 0)
-    for index, word in enumerate(words[1:], start=1):
-        lowered = word.strip(".,;:!?\"'()").lower()
-        if lowered in _EN_CLAUSE_WORDS:
-            add(index, 60)
-        elif lowered in _EN_SUBJECT_STARTS:
-            add(index, 80)
-    # 上一行以 “the / my / I / we…” 这类主语或限定词结尾也很别扭
-    for index, word in enumerate(words[:-1]):
-        if word.strip(".,;:!?\"'()").lower() in _EN_SUBJECT_STARTS:
-            add(index + 1, 140)
-
-    if scored:
-        cut = min(scored, key=lambda item: abs(item[0] - middle) + item[1])[0]
-    else:
-        cut = max(1, min(len(words) - 1, middle))
-
+    candidates = []
+    for index in range(1, len(words)):
+        previous = words[index - 1].rstrip().rstrip("\"'”’」』）)]】》")
+        if previous[-1:] in _LONG_TEXT_PUNCT:
+            candidates.append(index)
+    if not candidates:
+        return [text]
+    middle = len(words) / 2
+    cut = min(candidates, key=lambda item: abs(item - middle))
+    left = " ".join(words[:cut]).strip()
+    right = " ".join(words[cut:]).strip()
+    if not left or not right:
+        return [text]
     return (
-        _split_long_text(" ".join(words[:cut]), max_cjk, max_english)
-        + _split_long_text(" ".join(words[cut:]), max_cjk, max_english)
+        _split_long_text(left, max_cjk, max_english)
+        + _split_long_text(right, max_cjk, max_english)
     )
 
 

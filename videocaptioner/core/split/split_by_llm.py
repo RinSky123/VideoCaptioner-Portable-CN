@@ -187,25 +187,40 @@ def _validate_split_result(
             )
             return False, error_msg
 
-    # 检查每段长度是否超限
-    violations = []
-    for i, segment in enumerate(split_result, 1):
-        word_count = count_words(segment)
-
-        max_allowed = max_word_count_cjk if text_is_cjk else max_word_count_english
-
-        if word_count > max_allowed:
-            segment_preview = segment[:40] + "..." if len(segment) > 40 else segment
-            violations.append(
-                f"Segment {i} '{segment_preview}': {word_count} {'chars' if text_is_cjk else 'words'} > {max_allowed} limit"
+    # 只能在标点之后分段，不能按字数上限强行切断句子
+    boundary_violations = []
+    for i, segment in enumerate(split_result[:-1], 1):
+        if not _ends_with_punctuation(segment):
+            preview = segment[:40] + "..." if len(segment) > 40 else segment
+            boundary_violations.append(
+                f"Segment {i} '{preview}' does not end with punctuation"
             )
 
-    if violations:
-        error_msg = "Length violations:\n" + "\n".join(f"- {v}" for v in violations)
-        error_msg += "\n\nSplit these long segments further with <br>, then output the COMPLETE text with ALL segments (not just the fixed ones)."
+    if boundary_violations:
+        error_msg = "Punctuation boundary violations:\n" + "\n".join(
+            f"- {v}" for v in boundary_violations
+        )
+        error_msg += (
+            "\n\nYou may ONLY insert <br> after punctuation "
+            "(。！？!?…；;，,、：:). Do NOT split by character/word count. "
+            "If there is no punctuation, keep the text as one segment. "
+            "Output the COMPLETE text with ALL segments."
+        )
         return False, error_msg
 
     return True, ""
+
+
+_SPLIT_PUNCTUATION = set("。！？!?…；;，,、：:—–")
+_CLOSING_CHARS = set("\"'”’」』）)]】》")
+
+
+def _ends_with_punctuation(text: str) -> bool:
+    """分句是否以标点结尾（允许标点后面跟右引号/右括号）。"""
+    stripped = (text or "").strip()
+    while stripped and stripped[-1] in _CLOSING_CHARS:
+        stripped = stripped[:-1].rstrip()
+    return bool(stripped) and stripped[-1] in _SPLIT_PUNCTUATION
 
 
 if __name__ == "__main__":

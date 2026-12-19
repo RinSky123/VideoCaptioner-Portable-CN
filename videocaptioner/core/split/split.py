@@ -413,23 +413,9 @@ class SubtitleSplitter:
         )
         logger.debug(f"Grouped by time gaps: {len(segment_groups)}")
 
-        # 2. 按常见词分割长句
-        common_result_groups = []
-        for group in segment_groups:
-            max_word_count = (
-                self.max_word_count_cjk
-                if is_mainly_cjk("".join(seg.text for seg in group))
-                else self.max_word_count_english
-            )
-            if count_words("".join(seg.text for seg in group)) > max_word_count:
-                split_groups = self._split_by_common_words(group)
-                common_result_groups.extend(split_groups)
-            else:
-                common_result_groups.append(group)
-
-        # 3. 合并成字幕；这里不会再跨越停顿，因为输入已经是切好的块
+        # 2. 只按句末标点切句，不再按字数上限强行切分（会切出不成句的碎片）
         result_segments = []
-        for group in common_result_groups:
+        for group in segment_groups:
             result_segments.extend(self._merge_block_by_length(group))
 
         return result_segments
@@ -692,28 +678,24 @@ class SubtitleSplitter:
         result_segs.sort(key=lambda seg: seg.start_time)
         return result_segs
 
-    # 句末标点：中/日文句号、问号、感叹号、省略号，以及英文句点。
+    # 句末标点：中/日文句号、问号、感叹号、省略号、分号，以及英文句点。
     # 这些位置是天然的句子边界，优先在这里断开。
-    SENTENCE_END_CHARS = "。！？!?…."
+    SENTENCE_END_CHARS = "。！？!?….；;"
+    _SENTENCE_CLOSERS = "\"'”’」』）)]】》"
 
     def _merge_block_by_length(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
-        """把一块内部连续的词合并成不超过字数上限的字幕。
+        """把一块内部连续的词按标点合并成字幕。
 
         只在"同一段连续语音"内部合并，不会跨越停顿。
-        句末标点（。！？…）会优先断开，保证一句话就是一条字幕。
+        只按句末标点切句，不按字数上限强行切断句子。
         """
         if not segments:
             return []
 
-        # 1. 先按句末标点切分
-        sentence_groups = self._split_by_sentence_end(segments)
-        if len(sentence_groups) > 1:
-            result = []
-            for group in sentence_groups:
-                result.extend(self._pack_block(group))
-            return result
-
-        return self._pack_block(segments)
+        result: List[ASRDataSeg] = []
+        for group in self._split_by_sentence_end(segments):
+            result.extend(self._pack_block(group))
+        return result
 
     @classmethod
     def _split_by_sentence_end(
@@ -726,7 +708,10 @@ class SubtitleSplitter:
 
         for seg in segments:
             current.append(seg)
-            if seg.text.rstrip().endswith(enders):
+            stripped = seg.text.rstrip()
+            while stripped and stripped[-1] in cls._SENTENCE_CLOSERS:
+                stripped = stripped[:-1].rstrip()
+            if stripped.endswith(enders):
                 groups.append(current)
                 current = []
 
@@ -778,38 +763,19 @@ class SubtitleSplitter:
         return penalty
 
     def _pack_block(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
-        """把一块词打包成字幕。
-
-        先沿用原项目的「常见连接词切分」（主语/连词前、标点/语气词后），
-        拆不开或仍超长的，再按打分规则挑切点。
-        """
+        """把同一句的词合并成一条字幕，绝不按字数上限强行切开。"""
         if not segments:
             return []
-
-        merged_text = "".join(seg.text for seg in segments)
-        max_word_count = (
-            self.max_word_count_cjk
-            if is_mainly_cjk(merged_text)
-            else self.max_word_count_english
-        )
-
-        # 够短，整块就是一条
-        if count_words(merged_text) <= max_word_count or len(segments) < 2:
-            return [
-                ASRDataSeg(
-                    merged_text.strip(),
-                    segments[0].start_time,
-                    segments[-1].end_time,
-                )
-            ]
-
-        groups = self._split_by_common_words(segments)
-        if len(groups) > 1:
-            result: List[ASRDataSeg] = []
-            for group in groups:
-                result.extend(self._pack_block_by_length(group))
-            return result
-        return self._pack_block_by_length(segments)
+        merged_text = "".join(seg.text for seg in segments).strip()
+        if not merged_text:
+            return []
+        return [
+            ASRDataSeg(
+                merged_text,
+                segments[0].start_time,
+                segments[-1].end_time,
+            )
+        ]
 
     def _pack_block_by_length(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
         """不跨越句末标点，仅按字数上限把一块词打包成字幕。"""
