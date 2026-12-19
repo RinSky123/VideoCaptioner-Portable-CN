@@ -471,7 +471,10 @@ def fetch_latest_github_release(timeout: float = 15.0) -> UpdateRelease:
         raise RuntimeError("GitHub Releases 数据格式异常")
 
     for item in releases:
-        if not isinstance(item, dict) or item.get("draft"):
+        if not isinstance(item, dict):
+            continue
+        # 只检查正式版，忽略草稿和预发布（测试版）
+        if item.get("draft") or item.get("prerelease"):
             continue
         assets = item.get("assets") or []
         best = None
