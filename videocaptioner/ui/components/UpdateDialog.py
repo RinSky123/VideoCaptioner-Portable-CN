@@ -281,7 +281,7 @@ class UpdateDialog(MessageBoxBase):
 
         # 更新日志：普通富文本展示 + 高亮样式（不是输入框）
         self.notes_scroll = SmoothScrollArea(self)
-        self.notes_scroll.setFixedHeight(126)
+        self.notes_scroll.setFixedHeight(210)
         self.notes_scroll.setWidgetResizable(True)
         self.notes_scroll.setFrameShape(SmoothScrollArea.NoFrame)
         self.notes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
