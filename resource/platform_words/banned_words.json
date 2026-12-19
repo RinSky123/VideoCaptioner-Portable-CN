@@ -1,0 +1,1690 @@
+{
+  "version": 1,
+  "note": "YouTube / TikTok 常见违禁与风险词参考词库，非平台官方清单；平台政策会变化，请以实际审核结果为准。",
+  "rules": [
+    {
+      "id": "en_adult_sexual",
+      "terms": [
+        "porn",
+        "pornography",
+        "pornographic",
+        "nsfw",
+        "nude",
+        "nudes",
+        "naked",
+        "sex",
+        "sexual",
+        "sexy",
+        "erotic",
+        "erotica",
+        "orgasm",
+        "masturbation",
+        "masturbate",
+        "blowjob",
+        "handjob",
+        "cumshot",
+        "hentai",
+        "onlyfans",
+        "escort",
+        "prostitute",
+        "prostitution",
+        "brothel",
+        "stripper",
+        "striptease",
+        "fetish",
+        "bdsm",
+        "camgirl",
+        "milf",
+        "dildo",
+        "vibrator",
+        "boobs",
+        "tits",
+        "pussy",
+        "dick",
+        "cock",
+        "asshole"
+      ],
+      "categories": [
+        "adult"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_violence",
+      "terms": [
+        "kill",
+        "killed",
+        "killing",
+        "murder",
+        "murdered",
+        "murderer",
+        "rape",
+        "raped",
+        "rapist",
+        "behead",
+        "beheaded",
+        "beheading",
+        "decapitate",
+        "decapitated",
+        "massacre",
+        "slaughter",
+        "torture",
+        "gore",
+        "gory",
+        "blood",
+        "bloody",
+        "bleeding",
+        "corpse",
+        "cadaver",
+        "genocide",
+        "execution",
+        "lynch",
+        "dismember"
+      ],
+      "categories": [
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_self_harm",
+      "terms": [
+        "suicide",
+        "suicidal",
+        "self-harm",
+        "self harm"
+      ],
+      "categories": [
+        "self_harm"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_weapons",
+      "terms": [
+        "gun",
+        "guns",
+        "firearm",
+        "pistol",
+        "revolver",
+        "rifle",
+        "shotgun",
+        "machine gun",
+        "assault rifle",
+        "ak47",
+        "ar-15",
+        "ammo",
+        "ammunition",
+        "bomb",
+        "bombs",
+        "explosive",
+        "explosives",
+        "grenade",
+        "dynamite",
+        "molotov",
+        "landmine",
+        "missile",
+        "rocket launcher",
+        "silencer",
+        "switchblade",
+        "brass knuckles"
+      ],
+      "categories": [
+        "weapons"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_drugs",
+      "terms": [
+        "cocaine",
+        "heroin",
+        "meth",
+        "methamphetamine",
+        "fentanyl",
+        "opium",
+        "ecstasy",
+        "mdma",
+        "lsd",
+        "ketamine",
+        "crack cocaine",
+        "weed",
+        "marijuana",
+        "cannabis",
+        "hashish",
+        "psychedelic",
+        "narcotic",
+        "narcotics",
+        "drug dealer",
+        "drug dealing",
+        "get high",
+        "overdose",
+        "steroids",
+        "anabolic steroids"
+      ],
+      "categories": [
+        "drugs"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_profanity",
+      "terms": [
+        "fuck",
+        "fucking",
+        "fucked",
+        "motherfucker",
+        "shit",
+        "bullshit",
+        "bitch",
+        "bastard",
+        "asshole",
+        "dickhead",
+        "cunt",
+        "whore",
+        "slut"
+      ],
+      "categories": [
+        "profanity"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_hate",
+      "terms": [
+        "nigger",
+        "nigga",
+        "faggot",
+        "retard",
+        "retarded",
+        "spic",
+        "chink",
+        "kike",
+        "nazi",
+        "nazis",
+        "hitler",
+        "kkk",
+        "white supremacy",
+        "white supremacist",
+        "hate speech"
+      ],
+      "categories": [
+        "hate"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_threat_harassment",
+      "terms": [
+        "i will kill you",
+        "i'll kill you",
+        "kill you",
+        "going to kill you",
+        "shoot you",
+        "shoot up",
+        "beat you up",
+        "destroy you",
+        "ruin your life",
+        "doxx",
+        "doxxing",
+        "dox",
+        "swatting",
+        "blackmail",
+        "extort",
+        "extortion",
+        "stalker",
+        "stalking",
+        "revenge porn",
+        "kys",
+        "kill yourself"
+      ],
+      "categories": [
+        "threat",
+        "harassment"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_gambling",
+      "terms": [
+        "casino",
+        "gambling",
+        "betting",
+        "sports betting",
+        "bookmaker",
+        "slot machine",
+        "slots",
+        "poker",
+        "roulette",
+        "blackjack",
+        "baccarat",
+        "jackpot",
+        "lottery",
+        "bet365",
+        "1xbet",
+        "online casino"
+      ],
+      "categories": [
+        "gambling"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_extremism",
+      "terms": [
+        "terrorist",
+        "terrorism",
+        "isis",
+        "isil",
+        "al-qaeda",
+        "al qaeda",
+        "taliban",
+        "jihad",
+        "jihadist",
+        "extremist",
+        "extremism",
+        "mass shooting",
+        "school shooting",
+        "bomb threat",
+        "terror attack"
+      ],
+      "categories": [
+        "extremism",
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "en_tiktok_not_gaming",
+      "terms": [
+        "makeup tutorial",
+        "beauty routine",
+        "cooking recipe",
+        "cooking tutorial",
+        "recipe",
+        "workout",
+        "fitness routine",
+        "dance tutorial",
+        "dance challenge",
+        "prank",
+        "reaction video",
+        "storytime",
+        "life hack",
+        "travel vlog",
+        "unboxing",
+        "product review",
+        "grwm",
+        "get ready with me",
+        "q&a"
+      ],
+      "categories": [
+        "not_gaming"
+      ],
+      "families": [
+        "tiktok"
+      ],
+      "severity": "low"
+    },
+    {
+      "id": "en_medical_controversial",
+      "terms": [
+        "cure cancer",
+        "miracle cure",
+        "miracle treatment",
+        "detox cleanse",
+        "vaccine causes autism",
+        "anti-vax",
+        "anti-vaxxer",
+        "flat earth",
+        "covid hoax",
+        "pandemic hoax",
+        "conspiracy theory",
+        "miracle weight loss"
+      ],
+      "categories": [
+        "medical",
+        "controversial"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "medium"
+    },
+    {
+      "id": "de_adult",
+      "terms": [
+        "porno",
+        "pornografie",
+        "nackt",
+        "nacktheit",
+        "nackte",
+        "sex",
+        "sexuell",
+        "sexuelle",
+        "erotik",
+        "erotisch",
+        "orgasmus",
+        "masturbation",
+        "masturbieren",
+        "prostituierte",
+        "prostitution",
+        "bordell",
+        "stripclub",
+        "stripperin",
+        "bdsm",
+        "fetisch",
+        "schwanz",
+        "muschi",
+        "titten"
+      ],
+      "categories": [
+        "adult"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_violence",
+      "terms": [
+        "töten",
+        "getötet",
+        "tötung",
+        "mord",
+        "morden",
+        "mörder",
+        "ermorden",
+        "ermordet",
+        "vergewaltigung",
+        "vergewaltigen",
+        "vergewaltigt",
+        "enthaupten",
+        "enthauptet",
+        "massaker",
+        "folter",
+        "foltern",
+        "gefoltert",
+        "blut",
+        "blutig",
+        "blutung",
+        "leiche",
+        "leichen",
+        "genozid",
+        "hinrichtung"
+      ],
+      "categories": [
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_self_harm",
+      "terms": [
+        "selbstmord",
+        "selbstverletzung"
+      ],
+      "categories": [
+        "self_harm"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_drugs",
+      "terms": [
+        "kokain",
+        "heroin",
+        "meth",
+        "methamphetamin",
+        "fentanyl",
+        "opium",
+        "ecstasy",
+        "mdma",
+        "lsd",
+        "ketamin",
+        "cannabis",
+        "marihuana",
+        "haschisch",
+        "drogen",
+        "drogendealer",
+        "überdosis",
+        "steroid",
+        "anabolika"
+      ],
+      "categories": [
+        "drugs"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_weapons",
+      "terms": [
+        "waffe",
+        "waffen",
+        "schusswaffe",
+        "pistole",
+        "revolver",
+        "gewehr",
+        "schrotflinte",
+        "maschinengewehr",
+        "munition",
+        "bombe",
+        "bomben",
+        "sprengstoff",
+        "granate",
+        "dynamit"
+      ],
+      "categories": [
+        "weapons"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_profanity",
+      "terms": [
+        "fick",
+        "ficken",
+        "gefickt",
+        "scheiße",
+        "scheisse",
+        "arschloch",
+        "hurensohn",
+        "hure",
+        "nutte",
+        "wichser",
+        "schlampe",
+        "bastard",
+        "missgeburt",
+        "spast",
+        "spasti"
+      ],
+      "categories": [
+        "profanity"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_hate",
+      "terms": [
+        "nazi",
+        "nazis",
+        "hitler",
+        "hakenkreuz",
+        "judensau",
+        "untermensch",
+        "kanake",
+        "schwuchtel"
+      ],
+      "categories": [
+        "hate"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_gambling",
+      "terms": [
+        "casino",
+        "glücksspiel",
+        "wetten",
+        "sportwetten",
+        "spielautomat",
+        "roulette",
+        "blackjack",
+        "poker",
+        "lotterie",
+        "jackpot"
+      ],
+      "categories": [
+        "gambling"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_threat",
+      "terms": [
+        "ich bringe dich um",
+        "ich töte dich",
+        "ich erschieße dich",
+        "schlag dich kaputt",
+        "mobbing",
+        "erpressung",
+        "erpressen",
+        "stalker",
+        "stalking",
+        "tötet euch",
+        "bring dich um"
+      ],
+      "categories": [
+        "threat",
+        "harassment"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "de_tiktok_not_gaming",
+      "terms": [
+        "schminktutorial",
+        "make-up tutorial",
+        "kochrezept",
+        "rezept",
+        "fitness routine",
+        "workout",
+        "tanztutorial",
+        "tanzchallenge",
+        "streich",
+        "prank",
+        "reaktionsvideo",
+        "storytime",
+        "lifehack",
+        "reisevlog",
+        "unboxing",
+        "produktbewertung"
+      ],
+      "categories": [
+        "not_gaming"
+      ],
+      "families": [
+        "tiktok"
+      ],
+      "severity": "low"
+    },
+    {
+      "id": "fr_adult",
+      "terms": [
+        "porno",
+        "pornographie",
+        "pornographique",
+        "nudité",
+        "nue",
+        "nues",
+        "nu",
+        "sexe",
+        "sexuel",
+        "sexuelle",
+        "érotique",
+        "érotisme",
+        "orgasme",
+        "masturbation",
+        "masturber",
+        "prostituée",
+        "prostitution",
+        "bordel",
+        "strip-tease",
+        "bdsm",
+        "fétichisme",
+        "bite",
+        "chatte",
+        "seins"
+      ],
+      "categories": [
+        "adult"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_violence",
+      "terms": [
+        "tuer",
+        "tue",
+        "tué",
+        "tuée",
+        "meurtre",
+        "meurtrier",
+        "assassinat",
+        "assassiner",
+        "viol",
+        "violer",
+        "violée",
+        "décapiter",
+        "décapité",
+        "massacre",
+        "torture",
+        "torturer",
+        "sang",
+        "sanglant",
+        "saignement",
+        "cadavre",
+        "génocide",
+        "exécution"
+      ],
+      "categories": [
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_self_harm",
+      "terms": [
+        "suicide",
+        "automutilation"
+      ],
+      "categories": [
+        "self_harm"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_drugs",
+      "terms": [
+        "cocaïne",
+        "héroïne",
+        "méthamphétamine",
+        "fentanyl",
+        "opium",
+        "ecstasy",
+        "mdma",
+        "lsd",
+        "kétamine",
+        "cannabis",
+        "marijuana",
+        "haschisch",
+        "drogue",
+        "drogues",
+        "dealer",
+        "overdose",
+        "stéroïde",
+        "stéroïdes"
+      ],
+      "categories": [
+        "drugs"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_weapons",
+      "terms": [
+        "arme",
+        "armes",
+        "arme à feu",
+        "pistolet",
+        "revolver",
+        "fusil",
+        "fusil à pompe",
+        "mitrailleuse",
+        "munitions",
+        "bombe",
+        "bombes",
+        "explosif",
+        "explosifs",
+        "grenade",
+        "dynamite"
+      ],
+      "categories": [
+        "weapons"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_profanity",
+      "terms": [
+        "putain",
+        "merde",
+        "connard",
+        "connasse",
+        "salaud",
+        "salope",
+        "pute",
+        "fils de pute",
+        "enculé",
+        "encule",
+        "bâtard",
+        "nique ta mère"
+      ],
+      "categories": [
+        "profanity"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_hate",
+      "terms": [
+        "nazi",
+        "nazis",
+        "hitler",
+        "suprémaciste blanc",
+        "nègre",
+        "bougnoule",
+        "pd",
+        "tapette",
+        "attardé",
+        "handicapé mental"
+      ],
+      "categories": [
+        "hate"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_gambling",
+      "terms": [
+        "casino",
+        "jeu d'argent",
+        "paris sportifs",
+        "machine à sous",
+        "roulette",
+        "blackjack",
+        "poker",
+        "loterie",
+        "jackpot"
+      ],
+      "categories": [
+        "gambling"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_threat",
+      "terms": [
+        "je vais te tuer",
+        "je vais te buter",
+        "je te tue",
+        "tuer toi",
+        "harcèlement",
+        "harceler",
+        "chantage",
+        "faire chanter",
+        "stalker"
+      ],
+      "categories": [
+        "threat",
+        "harassment"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "fr_tiktok_not_gaming",
+      "terms": [
+        "tutoriel maquillage",
+        "tuto maquillage",
+        "recette de cuisine",
+        "recette",
+        "routine fitness",
+        "entraînement",
+        "tutoriel danse",
+        "challenge danse",
+        "prank",
+        "vidéo réaction",
+        "storytime",
+        "astuce",
+        "vlog voyage",
+        "unboxing",
+        "avis produit"
+      ],
+      "categories": [
+        "not_gaming"
+      ],
+      "families": [
+        "tiktok"
+      ],
+      "severity": "low"
+    },
+    {
+      "id": "es_adult",
+      "terms": [
+        "porno",
+        "pornografía",
+        "pornográfico",
+        "desnudo",
+        "desnuda",
+        "desnudos",
+        "sexo",
+        "sexual",
+        "erótico",
+        "erótica",
+        "orgasmo",
+        "masturbación",
+        "masturbar",
+        "prostituta",
+        "prostitución",
+        "burdel",
+        "striptease",
+        "bdsm",
+        "fetiche",
+        "polla",
+        "coño",
+        "tetas"
+      ],
+      "categories": [
+        "adult"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_violence",
+      "terms": [
+        "matar",
+        "mata",
+        "mató",
+        "asesinato",
+        "asesinar",
+        "asesino",
+        "violación",
+        "violar",
+        "violada",
+        "decapitar",
+        "decapitado",
+        "masacre",
+        "tortura",
+        "torturar",
+        "sangre",
+        "sangriento",
+        "sangrando",
+        "cadáver",
+        "genocidio",
+        "ejecución"
+      ],
+      "categories": [
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_self_harm",
+      "terms": [
+        "suicidio",
+        "autolesión"
+      ],
+      "categories": [
+        "self_harm"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_drugs",
+      "terms": [
+        "cocaína",
+        "heroína",
+        "metanfetamina",
+        "fentanilo",
+        "opio",
+        "éxtasis",
+        "mdma",
+        "lsd",
+        "ketamina",
+        "cannabis",
+        "marihuana",
+        "hachís",
+        "droga",
+        "drogas",
+        "narcotraficante",
+        "sobredosis",
+        "esteroide",
+        "esteroides"
+      ],
+      "categories": [
+        "drugs"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_weapons",
+      "terms": [
+        "arma",
+        "armas",
+        "arma de fuego",
+        "pistola",
+        "revólver",
+        "rifle",
+        "escopeta",
+        "ametralladora",
+        "munición",
+        "bomba",
+        "bombas",
+        "explosivo",
+        "explosivos",
+        "granada",
+        "dinamita"
+      ],
+      "categories": [
+        "weapons"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_profanity",
+      "terms": [
+        "joder",
+        "puta",
+        "puto",
+        "mierda",
+        "cabrón",
+        "cabrona",
+        "gilipollas",
+        "coño",
+        "hostia",
+        "hijo de puta",
+        "maricón",
+        "marica"
+      ],
+      "categories": [
+        "profanity"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_hate",
+      "terms": [
+        "nazi",
+        "nazis",
+        "hitler",
+        "supremacía blanca",
+        "negro de mierda",
+        "sudaca",
+        "indio"
+      ],
+      "categories": [
+        "hate"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_gambling",
+      "terms": [
+        "casino",
+        "apuestas",
+        "apuestas deportivas",
+        "tragamonedas",
+        "ruleta",
+        "blackjack",
+        "póker",
+        "lotería",
+        "jackpot"
+      ],
+      "categories": [
+        "gambling"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_threat",
+      "terms": [
+        "te voy a matar",
+        "voy a matarte",
+        "te mato",
+        "te voy a disparar",
+        "acoso",
+        "acosar",
+        "chantaje",
+        "extorsión",
+        "stalker"
+      ],
+      "categories": [
+        "threat",
+        "harassment"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "es_tiktok_not_gaming",
+      "terms": [
+        "tutorial de maquillaje",
+        "maquillaje tutorial",
+        "receta de cocina",
+        "receta",
+        "rutina de ejercicio",
+        "entrenamiento",
+        "tutorial de baile",
+        "reto de baile",
+        "prank",
+        "video de reacción",
+        "storytime",
+        "truco de vida",
+        "vlog de viaje",
+        "unboxing",
+        "reseña de producto"
+      ],
+      "categories": [
+        "not_gaming"
+      ],
+      "families": [
+        "tiktok"
+      ],
+      "severity": "low"
+    },
+    {
+      "id": "ja_adult",
+      "terms": [
+        "ポルノ",
+        "アダルト",
+        "エロ",
+        "エロい",
+        "エロ動画",
+        "ヌード",
+        "裸",
+        "全裸",
+        "半裸",
+        "セックス",
+        "性行為",
+        "性的",
+        "エロティック",
+        "オナニー",
+        "自慰",
+        "売春",
+        "風俗",
+        "ソープランド",
+        "ラブホテル",
+        "ストリップ",
+        "SM",
+        "フェチ",
+        "性器",
+        "陰茎",
+        "膣",
+        "おっぱい",
+        "乳首"
+      ],
+      "categories": [
+        "adult"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_violence",
+      "terms": [
+        "殺す",
+        "殺した",
+        "殺人",
+        "殺害",
+        "殺戮",
+        "強姦",
+        "レイプ",
+        "暴行",
+        "首切り",
+        "斬首",
+        "大量虐殺",
+        "拷問",
+        "血",
+        "流血",
+        "血まみれ",
+        "死体",
+        "遺体",
+        "虐殺",
+        "処刑",
+        "テロ"
+      ],
+      "categories": [
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_self_harm",
+      "terms": [
+        "自殺",
+        "自傷",
+        "自残"
+      ],
+      "categories": [
+        "self_harm"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_drugs",
+      "terms": [
+        "コカイン",
+        "ヘロイン",
+        "メタンフェタミン",
+        "覚醒剤",
+        "フェンタニル",
+        "アヘン",
+        "大麻",
+        "マリファナ",
+        "麻薬",
+        "ドラッグ",
+        "薬物",
+        "オーバードーズ",
+        "ステロイド"
+      ],
+      "categories": [
+        "drugs"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_weapons",
+      "terms": [
+        "銃",
+        "拳銃",
+        "ピストル",
+        "リボルバー",
+        "ライフル",
+        "散弾銃",
+        "機関銃",
+        "弾薬",
+        "爆弾",
+        "爆発物",
+        "手榴弾",
+        "ダイナマイト"
+      ],
+      "categories": [
+        "weapons"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_profanity",
+      "terms": [
+        "クソ",
+        "くそ",
+        "くそったれ",
+        "ファック",
+        "fuck",
+        "死ね",
+        "しね",
+        "消えろ",
+        "馬鹿",
+        "バカ",
+        "アホ",
+        "間抜け",
+        "ブス",
+        "デブ",
+        "キモい",
+        "気持ち悪い"
+      ],
+      "categories": [
+        "profanity"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "medium"
+    },
+    {
+      "id": "ja_hate",
+      "terms": [
+        "ナチ",
+        "ナチス",
+        "ヒトラー",
+        "レイシスト",
+        "差別",
+        "在日",
+        "部落"
+      ],
+      "categories": [
+        "hate"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "medium"
+    },
+    {
+      "id": "ja_gambling",
+      "terms": [
+        "カジノ",
+        "ギャンブル",
+        "賭け",
+        "スポーツベッティング",
+        "パチンコ",
+        "スロット",
+        "ルーレット",
+        "ブラックジャック",
+        "ポーカー",
+        "宝くじ"
+      ],
+      "categories": [
+        "gambling"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_threat",
+      "terms": [
+        "殺してやる",
+        "ぶっ殺す",
+        "お前を殺す",
+        "撃ち殺す",
+        "殴るぞ",
+        "ストーカー",
+        "つきまとい",
+        "恐喝",
+        "脅迫",
+        "嫌がらせ",
+        "いじめ"
+      ],
+      "categories": [
+        "threat",
+        "harassment"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "ja_tiktok_not_gaming",
+      "terms": [
+        "メイク動画",
+        "メイクチュートリアル",
+        "料理動画",
+        "レシピ",
+        "料理",
+        "筋トレ",
+        "ワークアウト",
+        "ダンス動画",
+        "ダンスチャレンジ",
+        "いたずら",
+        "ドッキリ",
+        "リアクション動画",
+        "体験談",
+        "ライフハック",
+        "旅行vlog",
+        "旅行ブイログ",
+        "開封動画",
+        "商品レビュー"
+      ],
+      "categories": [
+        "not_gaming"
+      ],
+      "families": [
+        "tiktok"
+      ],
+      "severity": "low"
+    },
+    {
+      "id": "zh_adult",
+      "terms": [
+        "色情",
+        "成人",
+        "裸体",
+        "全裸",
+        "半裸",
+        "裸照",
+        "性交",
+        "性行为",
+        "做爱",
+        "约炮",
+        "卖淫",
+        "嫖娼",
+        "妓女",
+        "小姐",
+        "桑拿",
+        "按摩院",
+        "情色",
+        "黄色网站",
+        "黄片",
+        "毛片",
+        "自慰",
+        "口交",
+        "肛交"
+      ],
+      "categories": [
+        "adult"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_violence",
+      "terms": [
+        "杀人",
+        "杀死",
+        "杀害",
+        "谋杀",
+        "强奸",
+        "轮奸",
+        "暴行",
+        "斩首",
+        "分尸",
+        "屠杀",
+        "拷问",
+        "酷刑",
+        "血腥",
+        "流血",
+        "鲜血",
+        "尸体",
+        "恐怖袭击",
+        "爆炸袭击",
+        "处决"
+      ],
+      "categories": [
+        "violence"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_self_harm",
+      "terms": [
+        "自杀",
+        "自残",
+        "自虐"
+      ],
+      "categories": [
+        "self_harm"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_drugs",
+      "terms": [
+        "可卡因",
+        "海洛因",
+        "冰毒",
+        "摇头丸",
+        "大麻",
+        "鸦片",
+        "毒品",
+        "吸毒",
+        "贩毒",
+        "制毒",
+        "兴奋剂",
+        "过量吸毒"
+      ],
+      "categories": [
+        "drugs"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_weapons",
+      "terms": [
+        "枪支",
+        "手枪",
+        "步枪",
+        "冲锋枪",
+        "机关枪",
+        "子弹",
+        "弹药",
+        "炸弹",
+        "爆炸物",
+        "手榴弹",
+        "雷管",
+        "炸药"
+      ],
+      "categories": [
+        "weapons"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_profanity",
+      "terms": [
+        "傻逼",
+        "傻b",
+        "煞笔",
+        "操你妈",
+        "草泥马",
+        "他妈的",
+        "妈的",
+        "贱人",
+        "婊子",
+        "狗日的",
+        "王八蛋",
+        "混蛋",
+        "畜生",
+        "杂种",
+        "去死",
+        "死全家"
+      ],
+      "categories": [
+        "profanity"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_hate",
+      "terms": [
+        "纳粹",
+        "希特勒",
+        "支那",
+        "黑鬼",
+        "娘炮",
+        "死基佬"
+      ],
+      "categories": [
+        "hate"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_gambling",
+      "terms": [
+        "赌场",
+        "赌博",
+        "博彩",
+        "网络赌博",
+        "下注",
+        "赌球",
+        "老虎机",
+        "轮盘",
+        "百家乐",
+        "二十一点",
+        "彩票"
+      ],
+      "categories": [
+        "gambling"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    },
+    {
+      "id": "zh_threat",
+      "terms": [
+        "杀了你",
+        "弄死你",
+        "砍死你",
+        "打死你",
+        "我杀了你",
+        "人肉搜索",
+        "开盒",
+        "威胁",
+        "恐吓",
+        "敲诈",
+        "勒索",
+        "跟踪骚扰"
+      ],
+      "categories": [
+        "threat",
+        "harassment"
+      ],
+      "families": [
+        "youtube",
+        "tiktok"
+      ],
+      "severity": "high"
+    }
+  ]
+}
