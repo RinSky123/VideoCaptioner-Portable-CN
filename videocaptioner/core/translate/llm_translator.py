@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import json_repair
@@ -15,6 +16,7 @@ from videocaptioner.core.translate.types import TargetLanguage
 from videocaptioner.core.utils.cache import generate_cache_key
 from videocaptioner.core.utils.sentence_refine import (
     SPHERE_SPLIT_MARK,
+    _ends_with_sentence_punct,
     split_sphere_reply,
 )
 
@@ -50,6 +52,53 @@ class LLMTranslator(BaseTranslator):
     # 语义球一次最多送多少条原文碎片
     SPHERE_SIZE = 4
 
+    # ------------------------------------------------------------ 分块
+    @staticmethod
+    def _is_natural_boundary(left: str, right: str) -> bool:
+        """两条字幕之间是否适合作为并发分块的边界。"""
+        left = (left or "").strip()
+        right = (right or "").strip()
+        if not left or not right:
+            return True
+        if _ends_with_sentence_punct(left):
+            return True
+        # 前一条没有句末标点，但后一条以大写开头（有大小写语言）也视为新句；
+        # 小写开头的 you / i 等是半句延续，不能在这里切开。
+        head = right.lstrip("\"'“”‘’(")
+        return bool(head) and head[0].isupper()
+
+    def _split_chunks(
+        self, translate_data_list: List[SubtitleProcessData]
+    ) -> List[List[SubtitleProcessData]]:
+        """按批次切分，但尽量把同一句的碎片留在同一块里。
+
+        一键任务的字幕来自 ASR 碎片，固定按 batch_num 截断很容易把
+        一句话从中间分到两个并发批次里，两边各自翻译就会把半句拆开。
+        """
+        batch = max(1, int(self.batch_num or 1))
+        total = len(translate_data_list)
+        if total <= batch:
+            return [translate_data_list] if total else []
+        texts = [str(d.original_text or "") for d in translate_data_list]
+        chunks: List[List[SubtitleProcessData]] = []
+        start = 0
+        while start < total:
+            end = min(start + batch, total)
+            if end < total:
+                radius = max(1, batch // 2)
+                lo = max(start + 1, end - radius)
+                hi = min(total - 1, end + radius)
+                best = None
+                for k in range(lo, hi + 1):
+                    if self._is_natural_boundary(texts[k - 1], texts[k]):
+                        if best is None or abs(k - end) < abs(best - end):
+                            best = k
+                if best is not None:
+                    end = best
+            chunks.append(translate_data_list[start:end])
+            start = end
+        return chunks
+
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
@@ -71,30 +120,45 @@ class LLMTranslator(BaseTranslator):
                 return merged
         return self._translate_plain(subtitle_chunk)
 
+    def _build_sphere_groups(self, texts: List[str]) -> List[List[int]]:
+        """按句子边界把相邻碎片分组，避免把两句话拼进同一个球。"""
+        groups: List[List[int]] = []
+        index = 0
+        total = len(texts)
+        while index < total:
+            members = [index]
+            index += 1
+            while index < total and len(members) < self.SPHERE_SIZE:
+                previous = texts[members[-1]].strip()
+                if _ends_with_sentence_punct(previous):
+                    break
+                members.append(index)
+                index += 1
+            groups.append(members)
+        return groups
+
     def _translate_spheres(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> Optional[List[SubtitleProcessData]]:
-        """把整块拼成语义球翻译一次，再拆回原来的顺序。
+        """把同一句的碎片拼成语义球翻译，再按原碎片拆回去。
 
-        任何一步不成立就返回 None，调用方走原来的逐条路径。
+        模型偶尔会漏掉/多出分隔标记：只重试失败的那几个球，
+        并且用更稳定的 JSON 数组格式再问一次，绝不让一个球失败就
+        把整块退回逐条翻译（那会把一句话拆成半句分别翻译）。
         """
         try:
             texts = [str(data.original_text or "") for data in subtitle_chunk]
-            spheres: List[List[int]] = []
-            groups: List[str] = []
-            index = 0
-            while index < len(texts):
-                group = texts[index:index + self.SPHERE_SIZE]
-                if len(group) > 1 and any(
-                    not g.strip() or SPHERE_SPLIT_MARK in g for g in group
-                ):
-                    return None
-                groups.append(SPHERE_SPLIT_MARK.join(g.strip() for g in group))
-                spheres.append(list(range(index, min(len(texts), index + self.SPHERE_SIZE))))
-                index += self.SPHERE_SIZE
-            if not any(len(s) > 1 for s in spheres):
+            if any(not text.strip() or SPHERE_SPLIT_MARK in text for text in texts):
+                return None
+            groups = self._build_sphere_groups(texts)
+            if not any(len(group) > 1 for group in groups):
+                # 每条都是完整句子，逐条翻译不会拆句
                 return None
 
+            group_strings = [
+                SPHERE_SPLIT_MARK.join(texts[i].strip() for i in group)
+                for group in groups
+            ]
             prompt = get_prompt(
                 "translate/standard",
                 target_language=self.target_language,
@@ -102,33 +166,159 @@ class LLMTranslator(BaseTranslator):
             )
             prompt += (
                 f"\n\n<segments>\nSome subtitles contain the marker {SPHERE_SPLIT_MARK} "
-                "between fragments of the same sentence. Translate each item; keep the "
+                "between fragments of the same sentence. Translate each item as one "
+                "coherent sentence; keep the "
                 f"same number of {SPHERE_SPLIT_MARK} markers, one translation per fragment.\n</segments>"
             )
-            result = self._agent_loop(prompt, {str(i): g for i, g in enumerate(groups)})
+            result = self._agent_loop(
+                prompt, {str(i): g for i, g in enumerate(group_strings)}
+            )
             if not isinstance(result, dict):
-                return None
-            translated = []
-            for group_index, members in enumerate(spheres):
-                text = str(result.get(str(group_index), "") or "")
-                pieces = split_sphere_reply(text, len(members))
+                result = {}
+
+            translated: List[Optional[str]] = [None] * len(texts)
+            failed_groups: List[int] = []
+            for group_index, members in enumerate(groups):
+                raw = str(result.get(str(group_index), "") or "")
                 if len(members) == 1:
-                    translated.append(text.strip())
-                elif pieces:
-                    translated.extend(pieces)
+                    piece = raw.strip()
+                    if piece:
+                        translated[members[0]] = piece
+                    else:
+                        failed_groups.append(group_index)
+                    continue
+                pieces = split_sphere_reply(raw, len(members))
+                if pieces and all(piece.strip() for piece in pieces):
+                    for member, piece in zip(members, pieces):
+                        translated[member] = piece.strip()
                 else:
-                    return None
-            if len(translated) != len(subtitle_chunk) or not all(translated):
+                    failed_groups.append(group_index)
+
+            if failed_groups:
+                retried = self._translate_sphere_groups_structured(
+                    texts, groups, failed_groups
+                )
+                for group_index, pieces in retried.items():
+                    for member, piece in zip(groups[group_index], pieces):
+                        translated[member] = piece.strip()
+                failed_groups = [
+                    group_index
+                    for group_index in failed_groups
+                    if group_index not in retried
+                ]
+            if failed_groups or any(not text for text in translated):
+                return None
+
+            # 只有整块都和原文完全一样才算模型没翻译；
+            # 个别碎片译文等于原文（如 OK / 人名 / 数字）是正常的，不能连坐整块。
+            if all(
+                (translated[i] or "").strip() == texts[i].strip()
+                for i in range(len(texts))
+            ):
                 return None
             for data, text in zip(subtitle_chunk, translated):
+                assert text is not None
                 data.translated_text = text
-                data.cacheable = text != (data.original_text or "").strip()
-                if not data.cacheable:
-                    return None
+                data.cacheable = text.strip() != (data.original_text or "").strip()
             return subtitle_chunk
         except Exception as exc:
             logger.warning("语义球翻译失败，改回逐条翻译：%s", exc)
             return None
+
+    def _translate_sphere_groups_structured(
+        self,
+        texts: List[str],
+        groups: List[List[int]],
+        failed_groups: List[int],
+    ) -> Dict[int, List[str]]:
+        """用 JSON 数组格式重试失败的语义球（比内联标记更稳）。"""
+        base_prompt = get_prompt(
+            "translate/standard",
+            target_language=self.target_language,
+            custom_prompt=self.custom_prompt,
+        )
+        system_prompt = base_prompt + (
+            "\n\n<segments>\nThe user message is a JSON object. Each value is an "
+            "array of consecutive subtitle fragments that together form one "
+            "sentence. Translate each array as ONE coherent sentence, then "
+            "distribute the translation back across the same number of fragments "
+            "in the same order. Return a JSON object with the same keys; each "
+            "value must be an array of strings with exactly the same length as "
+            "the input array, and no element may be empty.\n</segments>"
+        )
+        committed: Dict[int, List[str]] = {}
+        remaining = list(failed_groups)
+        last_error = "未得到有效响应"
+        for _ in range(self.MAX_STEPS):
+            if not remaining:
+                break
+            payload = {
+                str(group_index): [
+                    texts[i].strip() for i in groups[group_index]
+                ]
+                for group_index in remaining
+            }
+            prompt = system_prompt
+            if committed:
+                prompt += (
+                    "\n\n<already_translated>\n"
+                    + json.dumps(
+                        {str(k): v for k, v in committed.items()},
+                        ensure_ascii=False,
+                    )
+                    + "\n</already_translated>\n"
+                    "Only translate the remaining entries in the user message."
+                )
+            messages = [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ]
+            if last_error != "未得到有效响应":
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Previous output was invalid: {last_error}\n"
+                            "Fix it and output ONLY a valid JSON object with "
+                            "arrays of the same length as the input."
+                        ),
+                    }
+                )
+            response = call_llm(messages=messages, model=self.model)
+            content = (response.choices[0].message.content or "").strip()
+            try:
+                parsed = json_repair.loads(content)
+            except Exception:
+                parsed = None
+            errors: List[str] = []
+            if isinstance(parsed, dict):
+                for group_index in list(remaining):
+                    key = str(group_index)
+                    value = parsed.get(key)
+                    expected_len = len(groups[group_index])
+                    if not isinstance(value, list):
+                        errors.append(f"Key '{key}' must be an array")
+                        continue
+                    if len(value) != expected_len:
+                        errors.append(
+                            f"Key '{key}' needs {expected_len} items, got {len(value)}"
+                        )
+                        continue
+                    cleaned = [
+                        str(item).strip() if isinstance(item, str) else ""
+                        for item in value
+                    ]
+                    if any(not item for item in cleaned):
+                        errors.append(f"Key '{key}' contains empty items")
+                        continue
+                    committed[group_index] = cleaned
+                    remaining.remove(group_index)
+            else:
+                errors.append("Output must be a JSON object")
+            if not remaining:
+                break
+            last_error = "; ".join(errors) or "Some entries are missing"
+        return committed
 
     def _translate_plain(
         self, subtitle_chunk: List[SubtitleProcessData]
@@ -159,24 +349,51 @@ class LLMTranslator(BaseTranslator):
             # 处理反思翻译模式的结果
             if self.is_reflect and isinstance(result_dict, dict):
                 processed_result = {
-                    k: f"{v.get('native_translation', v) if isinstance(v, dict) else v}"
+                    k: str(
+                        v.get("native_translation", "")
+                        if isinstance(v, dict)
+                        else v
+                    )
                     for k, v in result_dict.items()
                 }
+            elif isinstance(result_dict, dict):
+                processed_result = {k: str(v) for k, v in result_dict.items()}
             else:
-                processed_result = {k: f"{v}" for k, v in result_dict.items()}
+                processed_result = {}
 
-            # 将结果填充回SubtitleProcessData；缺失/空译文或原文回退
-            # 只标记为不可缓存，绝不再把原文当译文写进缓存。
+            single_prompt = get_prompt(
+                "translate/single", target_language=self.target_language
+            )
+            # 缺失/空译文不能直接留给上层回退原文：逐条补译。
+            # 个别条目模型原样返回原文（常见于 OK / 人名 / 数字）也再问一次，
+            # 仍一样就接受，不再因为一条连累整块。
             for data in subtitle_chunk:
                 key = str(data.index)
+                original = (data.original_text or "").strip()
                 text = str(processed_result.get(key, "") or "").strip()
                 if not text:
-                    data.translated_text = ""
-                    data.cacheable = False
-                    continue
+                    text = self._translate_single_text(
+                        single_prompt, data.original_text
+                    )
+                    if text:
+                        processed_result[key] = text
+                if not text:
+                    raise RuntimeError(
+                        f"翻译结果缺失（第 {data.index} 条），请稍后重试"
+                    )
+                if (
+                    text == original
+                    and original
+                    and not re.fullmatch(r"[\d\s\W_]+", original)
+                ):
+                    alt = self._translate_single_text(
+                        single_prompt, data.original_text
+                    )
+                    if alt and alt.strip() != original:
+                        text = alt.strip()
+                        processed_result[key] = text
                 data.translated_text = text
-                if text == (data.original_text or "").strip():
-                    data.cacheable = False
+                data.cacheable = text != original
             return subtitle_chunk
         except openai.RateLimitError as e:
             logger.error(f"OpenAI Rate Limit Error: {str(e)}")
@@ -192,20 +409,40 @@ class LLMTranslator(BaseTranslator):
             raise
             return self._translate_chunk_single(subtitle_chunk)
 
+    @staticmethod
+    def _entry_text(value: Any) -> str:
+        if isinstance(value, dict):
+            value = value.get("native_translation")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return ""
+
+    def _translate_single_text(self, prompt: str, text: str) -> str:
+        """用单条提示词补译，失败返回空串。"""
+        try:
+            response = call_llm(
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": text},
+                ],
+                model=self.model,
+                temperature=0.2,
+            )
+            return (response.choices[0].message.content or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("单条补译失败：%s", exc)
+            return ""
+
     def _agent_loop(
         self, system_prompt: str, subtitle_dict: Dict[str, str]
     ) -> Dict[str, str]:
         """Agent loop翻译字幕块"""
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(subtitle_dict, ensure_ascii=False)},
-        ]
         last_response_dict = None
+        last_merged: Optional[Dict[str, Any]] = None
         last_error = "未得到有效响应"
         # 已经确认正确的条目只问一次：后续请求只带上没译好/被判错的几条，
         # 思考类模型（deepseek-reasoner 等）不用把整块重新想一遍。
-        # 只有全部正确才提交这条状态，哨兵只用于判断"是否全部正确"。
-        committed: Dict[str, str] = {}
+        committed: Dict[str, Any] = {}
         # llm 反馈循环
         for _ in range(self.MAX_STEPS):
             remaining = {
@@ -215,7 +452,7 @@ class LLMTranslator(BaseTranslator):
             }
             if not remaining:
                 return dict(committed)
-            prompt = messages[0]["content"]
+            prompt = system_prompt
             if committed:
                 prompt += (
                     "\n\n<already_translated>\n"
@@ -228,40 +465,38 @@ class LLMTranslator(BaseTranslator):
                 {"role": "user", "content": json.dumps(remaining, ensure_ascii=False)},
             ]
             response = call_llm(messages=request_messages, model=self.model)
-            response_dict = json_repair.loads(
-                response.choices[0].message.content.strip()
-            )
+            content = (response.choices[0].message.content or "").strip()
+            try:
+                response_dict = json_repair.loads(content)
+            except Exception:
+                response_dict = None
             last_response_dict = response_dict
-            merged = dict(committed)
+            merged: Dict[str, Any] = dict(committed)
             if isinstance(response_dict, dict):
-                merged.update(response_dict)
-            else:
-                merged = response_dict
+                for key, value in response_dict.items():
+                    if key in subtitle_dict and self._entry_text(value):
+                        merged[key] = value
             is_valid, error_message = self._validate_llm_response(
                 merged, subtitle_dict
             )
             if is_valid:
                 return merged
             last_error = error_message
-            # 没变的部分（含已提交的 + 本次新的好条目）视为已确认
-            if isinstance(merged, dict):
-                committed = merged
-            last_feedback = merged if isinstance(merged, dict) else last_response_dict
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": json.dumps(last_feedback, ensure_ascii=False),
-                }
-            )
-            messages.append(
-                {
-                    "role": "user",
-                    "content": f"Error: {error_message}\n\nFix the errors above and output ONLY a valid JSON dictionary (keys: {', '.join(remaining)})",
-                }
-            )
+            last_merged = merged if isinstance(merged, dict) else None
+            # 只把「非空且确实和原文不同」的条目视为已确认；
+            # 空译文、缺失项、原样返回原文的条目下一轮必须重问。
+            for key, original in subtitle_dict.items():
+                if key in committed:
+                    continue
+                if key in merged:
+                    text = self._entry_text(merged[key])
+                    if text and text != (original or "").strip():
+                        committed[key] = merged[key]
 
+        if isinstance(last_merged, dict):
+            # 返回已确认的 + 最后一轮拿到的结果；缺失/空/原文项由调用方补译
+            return last_merged
         if isinstance(last_response_dict, dict):
-            # 允许部分可用结果，但缺失/原文项已在下面标记为不可缓存
             return last_response_dict
         raise RuntimeError(f"LLM 翻译校验失败：{last_error}")
 

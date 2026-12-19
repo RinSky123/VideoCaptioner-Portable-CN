@@ -158,14 +158,26 @@ class SubtitleThread(QThread):
             assert subtitle_config is not None, self.tr("字幕配置为空")
 
             asr_data = ASRData.from_subtitle_file(subtitle_path)
+            # 单独翻译一个字幕文件时，严格保留原字幕的分段与时间轴；
+            # 只有从视频开始的一键流程，或用户明确开了「字幕分割」时才重排。
+            preserve_timing = (
+                not getattr(self.task, "need_next_task", False)
+                and bool(subtitle_config.need_translate)
+                and not bool(subtitle_config.need_split)
+            )
             # 旧字幕文件也可能带着片尾静音里重复前文的幻觉
-            asr_data.drop_trailing_repeats()
+            if not preserve_timing:
+                asr_data.drop_trailing_repeats()
             self.cancel_token.check()
 
             # 用视频里的真实停顿修正时间轴。
             # 有些长音频 ASR 会返回一条跨越多处静音的大片段，文本其实是
             # 好几句；只按字数估算会横跨静音，字幕和声音对不上。
-            if self.task.video_path and not asr_data.is_word_timestamp():
+            if (
+                not preserve_timing
+                and self.task.video_path
+                and not asr_data.is_word_timestamp()
+            ):
                 # 修正前先按标点切成完整句子，避免一条长句被静音/字数
                 # 拆成跨句的碎片，导致文字和时间对不上。
                 asr_data = self._maybe_normalize(subtitle_config, asr_data)
@@ -194,7 +206,11 @@ class SubtitleThread(QThread):
             # - 单条字幕明显超出字数上限 → 也要断开。
             #   日文/韩文等没有空格的语言，ASR 经常返回十几秒的整段话，
             #   不强制断句就会几句并成一条。
-            should_split = self._should_split(subtitle_config, asr_data)
+            should_split = (
+                False
+                if preserve_timing
+                else self._should_split(subtitle_config, asr_data)
+            )
 
             # 1. 拆成词级时间戳（没有词级信息时按字符估算）
             if should_split and not asr_data.is_word_timestamp():
@@ -230,10 +246,11 @@ class SubtitleThread(QThread):
             # 最后再整理一次：把被停顿拆开的半句拼回去，
             # 并把一条里塞了多句的情况按句末标点切开。
             # 关闭「字幕分割」时这一步跳过，保持原样。
-            normalized = self._maybe_normalize(subtitle_config, asr_data)
-            if normalized is not asr_data:
-                asr_data = normalized
-                self.update_all.emit(asr_data.to_json())
+            if not preserve_timing:
+                normalized = self._maybe_normalize(subtitle_config, asr_data)
+                if normalized is not asr_data:
+                    asr_data = normalized
+                    self.update_all.emit(asr_data.to_json())
             self.cancel_token.check()
 
             # 3. 优化字幕
@@ -259,10 +276,13 @@ class SubtitleThread(QThread):
                 asr_data = optimizer.optimize_subtitle(asr_data)
                 # 优化模型可能把几句又合在一起，这里再整理一次。
                 # 必须先按标点整理，再决定是否去掉末尾标点。
-                normalized = self._maybe_normalize(subtitle_config, asr_data)
-                if normalized is not asr_data:
-                    asr_data = normalized
-                if subtitle_config.remove_punctuation:
+                if not preserve_timing:
+                    normalized = self._maybe_normalize(subtitle_config, asr_data)
+                    if normalized is not asr_data:
+                        asr_data = normalized
+                # 还要翻译时保留标点，翻译阶段需要靠句末标点判断句子边界；
+                # 翻译完成后再统一去标点。
+                if subtitle_config.remove_punctuation and not subtitle_config.need_translate:
                     asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
             self.cancel_token.check()
@@ -305,7 +325,11 @@ class SubtitleThread(QThread):
             )
             if strict_word_timing:
                 logger.info("词级时间戳模式：跳过静音边界吸附，保留模型原始时间")
-            if self.task.video_path and not strict_word_timing:
+            if (
+                self.task.video_path
+                and not strict_word_timing
+                and not preserve_timing
+            ):
                 snapped = self._safe_step(
                     "静音吸附",
                     lambda: snap_timestamps_to_speech(
@@ -321,9 +345,10 @@ class SubtitleThread(QThread):
                 )
                 if snapped is not None:
                     asr_data = snapped
-            self._safe_step("时间轴修正", asr_data.enforce_timing)
+            if not preserve_timing:
+                self._safe_step("时间轴修正", asr_data.enforce_timing)
             # 字幕不能比视频长：片尾静音/重复台词常把最后一句推到屏外
-            if self.task.video_path:
+            if self.task.video_path and not preserve_timing:
                 duration_ms = get_media_duration_ms(self.task.video_path)
                 if duration_ms:
                     self._safe_step(

@@ -20,8 +20,8 @@ class BaseTranslator(ABC):
     """翻译器基类"""
 
     # 单块翻译失败后的重试次数（网络抖动、限流、超时都能自愈）
-    CHUNK_RETRY_ATTEMPTS = 3
-    # 重试退避基数：1s → 2s → 4s
+    CHUNK_RETRY_ATTEMPTS = 4
+    # 重试退避基数：1s → 2s → 4s → 8s
     CHUNK_RETRY_BASE_DELAY = 1.0
     # 失败条目超过这个比例才让整个任务失败；零散漏译保留原文继续
     FATAL_FAIL_RATE = 0.9
@@ -99,6 +99,7 @@ class BaseTranslator(ABC):
         future_to_chunk = {}
         translated_list = []
         failed_count = 0
+        failed_chunks = []
         total_segments = sum(len(c) for c in chunks)
 
         for chunk in chunks:
@@ -113,8 +114,21 @@ class BaseTranslator(ABC):
                 translated_list.extend(result)
             except Exception as e:
                 logger.error(f"Translation chunk failed: {e}")
-                failed_count += len(future_to_chunk[future])
-                translated_list.extend(future_to_chunk[future])
+                failed_chunks.append(future_to_chunk[future])
+
+        # 并发阶段失败的块再串行补一轮：限流/超时往往是并发太高，
+        # 降成串行后大多能救回来，避免留下原文没翻译。
+        for chunk in failed_chunks:
+            if not self.is_running:
+                break
+            try:
+                time.sleep(self.CHUNK_RETRY_BASE_DELAY)
+                result = self._safe_translate_chunk(chunk)
+                translated_list.extend(result)
+            except Exception as e:
+                logger.error(f"Translation chunk retry failed: {e}")
+                failed_count += len(chunk)
+                translated_list.extend(chunk)
 
         # 只有几乎全挂才算任务失败；零散漏译保留原文继续，
         # 否则一次网络抖动就会让整段字幕白翻。
