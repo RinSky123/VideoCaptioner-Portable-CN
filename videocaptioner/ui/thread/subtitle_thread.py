@@ -153,19 +153,12 @@ class SubtitleThread(QThread):
             assert subtitle_config is not None, self.tr("字幕配置为空")
 
             asr_data = ASRData.from_subtitle_file(subtitle_path)
-            # 单独翻译一个字幕文件时，严格保留原字幕的分段与时间轴；
-            # 只有从视频开始的一键流程，或用户明确开了「字幕分割」时才重排。
-            preserve_timing = (
-                not getattr(self.task, "need_next_task", False)
-                and bool(subtitle_config.need_translate)
-                and not bool(subtitle_config.need_split)
-            )
             # 旧字幕文件也可能带着片尾静音里重复前文的幻觉
-            if not preserve_timing:
-                asr_data.drop_trailing_repeats()
+            asr_data.drop_trailing_repeats()
             self.cancel_token.check()
 
             # 时间轴已在转录阶段处理完毕，这里不再做音频停顿分析/时间轴修正。
+            # 单独翻译和一键任务共用同一套字幕处理流程与字幕面板设置。
 
             # 是否要做断句：
             # - 用户开了「字幕分割」→ 做（走大模型）
@@ -173,11 +166,7 @@ class SubtitleThread(QThread):
             # - 单条字幕明显超出字数上限 → 也要断开。
             #   日文/韩文等没有空格的语言，ASR 经常返回十几秒的整段话，
             #   不强制断句就会几句并成一条。
-            should_split = (
-                False
-                if preserve_timing
-                else self._should_split(subtitle_config, asr_data)
-            )
+            should_split = self._should_split(subtitle_config, asr_data)
 
             # 1. 拆成词级时间戳（没有词级信息时按字符估算）
             if should_split and not asr_data.is_word_timestamp():
@@ -213,11 +202,10 @@ class SubtitleThread(QThread):
             # 最后再整理一次：把被停顿拆开的半句拼回去，
             # 并把一条里塞了多句的情况按句末标点切开。
             # 关闭「字幕分割」时这一步跳过，保持原样。
-            if not preserve_timing:
-                normalized = self._maybe_normalize(subtitle_config, asr_data)
-                if normalized is not asr_data:
-                    asr_data = normalized
-                    self.update_all.emit(asr_data.to_json())
+            normalized = self._maybe_normalize(subtitle_config, asr_data)
+            if normalized is not asr_data:
+                asr_data = normalized
+                self.update_all.emit(asr_data.to_json())
             self.cancel_token.check()
 
             # 3. 优化字幕
@@ -243,10 +231,9 @@ class SubtitleThread(QThread):
                 asr_data = optimizer.optimize_subtitle(asr_data)
                 # 优化模型可能把几句又合在一起，这里再整理一次。
                 # 必须先按标点整理，再决定是否去掉末尾标点。
-                if not preserve_timing:
-                    normalized = self._maybe_normalize(subtitle_config, asr_data)
-                    if normalized is not asr_data:
-                        asr_data = normalized
+                normalized = self._maybe_normalize(subtitle_config, asr_data)
+                if normalized is not asr_data:
+                    asr_data = normalized
                 # 还要翻译时保留标点，翻译阶段需要靠句末标点判断句子边界；
                 # 翻译完成后再统一去标点。
                 if subtitle_config.remove_punctuation and not subtitle_config.need_translate:
