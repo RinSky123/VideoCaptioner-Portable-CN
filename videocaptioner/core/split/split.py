@@ -762,27 +762,30 @@ class SubtitleSplitter:
             penalty += 80
         return penalty
 
+    _PUNCT_BREAK_CHARS = "。！？!?….；;，,、：:—-–"
+    _PUNCT_CLOSERS = "\"'”’」』）)]】》"
+
+    @classmethod
+    def _ends_with_punct(cls, text: str) -> bool:
+        stripped = (text or "").rstrip()
+        while stripped and stripped[-1] in cls._PUNCT_CLOSERS:
+            stripped = stripped[:-1].rstrip()
+        return bool(stripped) and stripped[-1] in cls._PUNCT_BREAK_CHARS
+
     def _pack_block(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
-        """把同一句的词合并成一条字幕，绝不按字数上限强行切开。"""
+        """把同一句的词合并成字幕；超过长度上限时只在最近的标点处切。"""
         if not segments:
             return []
+        return self._pack_block_by_length(segments)
+
+    def _pack_block_by_length(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
+        """超过长度上限时，找离目标长度最近的标点切分；没有标点就不切。"""
+        if not segments:
+            return []
+
         merged_text = "".join(seg.text for seg in segments).strip()
         if not merged_text:
             return []
-        return [
-            ASRDataSeg(
-                merged_text,
-                segments[0].start_time,
-                segments[-1].end_time,
-            )
-        ]
-
-    def _pack_block_by_length(self, segments: List[ASRDataSeg]) -> List[ASRDataSeg]:
-        """不跨越句末标点，仅按字数上限把一块词打包成字幕。"""
-        if not segments:
-            return []
-
-        merged_text = "".join(seg.text for seg in segments)
         max_word_count = (
             self.max_word_count_cjk
             if is_mainly_cjk(merged_text)
@@ -793,41 +796,31 @@ class SubtitleSplitter:
         if count_words(merged_text) <= max_word_count or len(segments) < 2:
             return [
                 ASRDataSeg(
-                    merged_text.strip(),
+                    merged_text,
                     segments[0].start_time,
                     segments[-1].end_time,
                 )
             ]
 
-        # 太长：在中段附近挑一个最自然的切点。
-        # 先按标点/连词/主语打分，分数相同再选停顿大的位置。
-        n = len(segments)
-        gaps = [
-            segments[i + 1].start_time - segments[i].end_time for i in range(n - 1)
-        ]
-        all_equal = all(abs(gap - gaps[0]) < 1e-6 for gap in gaps)
+        # 只允许在标点后切，并选离长度上限最近的那个标点
+        candidates = []
+        for i in range(len(segments) - 1):
+            left_text = "".join(seg.text for seg in segments[: i + 1]).strip()
+            if self._ends_with_punct(left_text):
+                candidates.append((i, count_words(left_text)))
+        if not candidates:
+            return [
+                ASRDataSeg(
+                    merged_text,
+                    segments[0].start_time,
+                    segments[-1].end_time,
+                )
+            ]
 
-        start_idx = max(n // 6, 0)
-        end_idx = min((5 * n) // 6, n - 2)
-        candidates = list(range(start_idx, max(end_idx, start_idx + 1)))
-        if candidates:
-            def score(i: int) -> tuple:
-                left = "".join(seg.text for seg in segments[: i + 1])
-                right = "".join(seg.text for seg in segments[i + 1 :])
-                penalty = self._pack_boundary_penalty(left, right)
-                # 别切出只有一个字/一个词的孤儿行
-                if len(right.strip()) < 2 or len(left.strip()) < 2:
-                    penalty += 100
-                # 停顿越大越像句间边界；用毫秒折算成小分差
-                gap_bonus = 0 if all_equal else -min(60, int(gaps[i] / 20))
-                return (penalty + gap_bonus, abs(i - n // 2))
-
-            split_index = min(candidates, key=score)
-        else:
-            split_index = n // 2
-        if split_index <= 0 or split_index >= n - 1:
-            split_index = n // 2
-
+        split_index, _ = min(
+            candidates,
+            key=lambda item: abs(item[1] - max_word_count),
+        )
         first = self._pack_block_by_length(segments[: split_index + 1])
         second = self._pack_block_by_length(segments[split_index + 1 :])
         return first + second

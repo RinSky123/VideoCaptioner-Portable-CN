@@ -252,18 +252,10 @@ _LONG_TEXT_PUNCT = set("，,、；;：:。！？!?…—–")
 def _split_long_text(
     text: str, max_cjk: int, max_english: int
 ) -> List[str]:
-    """超长单句只在标点处拆小；没有标点就保持整句，绝不按字数硬切。"""
+    """超过长度上限时，在离上限最近的标点处切开；没有标点就保持整句。"""
     text = text.strip()
     if not text:
         return []
-
-    # 先看是不是“两段都够长”的并列句：即使总长度没超限也断开
-    clause_parts = _split_balanced_clause(text)
-    if len(clause_parts) > 1:
-        result: List[str] = []
-        for part in clause_parts:
-            result.extend(_split_long_text(part, max_cjk, max_english))
-        return result
 
     if is_mainly_cjk(text):
         if len(text) <= max_cjk:
@@ -275,8 +267,8 @@ def _split_long_text(
         ]
         if not candidates:
             return [text]
-        middle = len(text) // 2
-        pos = min(candidates, key=lambda item: abs(item - middle))
+        target = min(max(1, int(max_cjk)), len(text) - 1)
+        pos = min(candidates, key=lambda item: abs(item - target))
         left = text[:pos].strip()
         right = text[pos:].strip()
         if not left or not right:
@@ -297,8 +289,8 @@ def _split_long_text(
             candidates.append(index)
     if not candidates:
         return [text]
-    middle = len(words) / 2
-    cut = min(candidates, key=lambda item: abs(item - middle))
+    target = min(max(1, int(max_english)), len(words) - 1)
+    cut = min(candidates, key=lambda item: abs(item - target))
     left = " ".join(words[:cut]).strip()
     right = " ".join(words[cut:]).strip()
     if not left or not right:
