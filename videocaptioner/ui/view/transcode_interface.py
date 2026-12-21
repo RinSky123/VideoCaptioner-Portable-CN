@@ -1,5 +1,6 @@
 """转码界面：视频 / 音频 / 图片互转，以及多音轨提取。"""
 
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from PyQt5.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
+    QScrollBar,
     QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
@@ -27,6 +29,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     LineEdit,
+    MessageBox,
     MessageBoxBase,
     PrimaryPushButton,
     ProgressBar,
@@ -41,6 +44,7 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 
+from videocaptioner.config import APPDATA_PATH
 from videocaptioner.core.constant import (
     INFOBAR_DURATION_ERROR,
     INFOBAR_DURATION_SUCCESS,
@@ -185,6 +189,76 @@ class _TrackNameDialog(MessageBoxBase):
 
     def name(self) -> str:
         return self.nameEdit.text().strip()
+
+
+SILENCE_PRESETS_PATH = APPDATA_PATH / "silence_presets.json"
+
+
+def _load_silence_presets() -> dict:
+    """读取去气口参数预设；文件损坏时忽略，不影响面板使用。"""
+    try:
+        if not SILENCE_PRESETS_PATH.is_file():
+            return {}
+        data = json.loads(SILENCE_PRESETS_PATH.read_text(encoding="utf-8-sig"))
+        raw = data.get("presets", data) if isinstance(data, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(name): dict(values)
+            for name, values in raw.items()
+            if str(name).strip() and isinstance(values, dict)
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取去气口预设失败：%s", e)
+        return {}
+
+
+def _save_silence_presets(presets: dict) -> None:
+    """原子写回去气口参数预设。"""
+    APPDATA_PATH.mkdir(parents=True, exist_ok=True)
+    tmp = SILENCE_PRESETS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(
+            {"presets": presets}, ensure_ascii=False, indent=2
+        ),
+        encoding="utf-8",
+    )
+    os.replace(tmp, SILENCE_PRESETS_PATH)
+
+
+class _PresetNameDialog(MessageBoxBase):
+    """输入去气口参数预设名称。"""
+
+    def __init__(self, title: str, current: str = "", parent=None):
+        super().__init__(parent)
+        self.titleLabel = BodyLabel(title, self)
+        self.nameEdit = LineEdit(self)
+        self.nameEdit.setText(current)
+        self.nameEdit.setPlaceholderText(self.tr("输入预设名称"))
+        self.nameEdit.setClearButtonEnabled(True)
+        hint = BodyLabel(
+            self.tr("同名预设会被覆盖；预设只保存气口参数，不包含文件和输出目录。"),
+            self,
+        )
+        hint.setStyleSheet("color: #888888; font-size: 12px;")
+        hint.setWordWrap(True)
+        self.viewLayout.addWidget(self.titleLabel)
+        self.viewLayout.addWidget(self.nameEdit)
+        self.viewLayout.addWidget(hint)
+        self.yesButton.setText(self.tr("保存"))
+        self.cancelButton.setText(self.tr("取消"))
+        self.widget.setMinimumWidth(380)
+        self.nameEdit.selectAll()
+
+    def name(self) -> str:
+        return self.nameEdit.text().strip()
+
+    def validate(self) -> bool:
+        if not self.name():
+            self.nameEdit.setPlaceholderText(self.tr("请输入预设名称"))
+            self.nameEdit.setFocus()
+            return False
+        return True
 
 
 class _SilenceAnalyzeThread(QThread):
@@ -338,6 +412,14 @@ class SilencePreviewWidget(QWidget):
         anchor_ms = max(start, min(end, float(anchor_ms)))
         ratio = (anchor_ms - start) / span
         self._set_view(anchor_ms - ratio * new_span, new_span)
+
+    def set_view_start(self, start_ms: float):
+        duration = self._duration()
+        if duration <= 0:
+            return
+        start, end = self.visible_range()
+        span = max(1.0, end - start)
+        self._set_view(start_ms, span)
 
     def zoom_by(self, factor: float, anchor_x=None):
         if self._analysis is None:
@@ -1224,6 +1306,8 @@ class TranscodeInterface(QWidget):
         self._silence_pending_full = False
         self._silence_action = ""
         self._silence_updating = False
+        self._silence_presets = _load_silence_presets()
+        self._silence_preset_updating = False
         self._silence_timer = QTimer(self)
         self._silence_timer.setSingleShot(True)
         self._silence_timer.setInterval(180)
@@ -1805,6 +1889,47 @@ class TranscodeInterface(QWidget):
         )
         layout.addWidget(self.silence_files, 1)
 
+        # 参数预设
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_row.addWidget(BodyLabel(self.tr("参数预设"), page))
+        self.silence_preset_combo = ComboBox(page)
+        self.silence_preset_combo.setFixedWidth(180)
+        self.silence_preset_combo.setPlaceholderText(self.tr("选择预设…"))
+        self.silence_preset_combo.setToolTip(
+            self.tr("选择已保存的气口参数预设并一键套用")
+        )
+        self.silence_preset_combo.activated.connect(
+            self._on_silence_preset_selected
+        )
+        preset_row.addWidget(self.silence_preset_combo)
+        self.silence_preset_save = PushButton(
+            self.tr("保存预设"), page, FIF.SAVE
+        )
+        self.silence_preset_save.setToolTip(
+            self.tr("把当前阈值、偏移、采样间隔等参数保存为预设")
+        )
+        self.silence_preset_save.clicked.connect(
+            self._on_save_silence_preset
+        )
+        preset_row.addWidget(self.silence_preset_save)
+        self.silence_preset_delete = ToolButton(FIF.DELETE, page)
+        self.silence_preset_delete.setToolTip(
+            self.tr("删除当前选中的参数预设")
+        )
+        self.silence_preset_delete.clicked.connect(
+            self._on_delete_silence_preset
+        )
+        preset_row.addWidget(self.silence_preset_delete)
+        preset_row.addStretch(1)
+        preset_hint = CaptionLabel(
+            self.tr("可把常用的阈值 / 偏移 / 采样组合保存成预设，下次直接套用"),
+            page,
+        )
+        preset_hint.setStyleSheet("color: rgba(128,128,128,0.9);")
+        preset_row.addWidget(preset_hint)
+        layout.addLayout(preset_row)
+
         # 参数第一行：能量阈值 / 最短静音 / 采样间隔
         row1 = QHBoxLayout()
         row1.setSpacing(4)
@@ -1885,9 +2010,9 @@ class TranscodeInterface(QWidget):
         row2.addWidget(self.silence_offset_out)
 
         self.silence_lock = CheckBox(self.tr("联动"), page)
-        self.silence_lock.setChecked(True)
+        self.silence_lock.setChecked(False)
         self.silence_lock.setToolTip(self.tr("前后偏移保持相同数值"))
-        self.silence_offset_out.setEnabled(False)
+        self.silence_offset_out.setEnabled(True)
         row2.addWidget(self.silence_lock)
         row2.addSpacing(8)
 
@@ -1960,6 +2085,42 @@ class TranscodeInterface(QWidget):
         self.silence_zoom_slider.valueChanged.connect(
             self._on_silence_zoom_slider_changed
         )
+        self.silence_scroll = QScrollBar(Qt.Horizontal, page)
+        self.silence_scroll.setFixedHeight(10)
+        self.silence_scroll.setToolTip(self.tr("左右拖动查看波形不同位置"))
+        self.silence_scroll.setStyleSheet(
+            """
+            QScrollBar:horizontal {
+                background: transparent;
+                height: 10px;
+                margin: 0px;
+            }
+            QScrollBar::handle:horizontal {
+                background: rgba(128, 128, 128, 0.55);
+                border-radius: 5px;
+                min-width: 28px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: rgba(128, 128, 128, 0.78);
+            }
+            QScrollBar::handle:horizontal:disabled {
+                background: rgba(128, 128, 128, 0.28);
+            }
+            QScrollBar::add-line:horizontal,
+            QScrollBar::sub-line:horizontal {
+                width: 0px;
+                height: 0px;
+            }
+            QScrollBar::add-page:horizontal,
+            QScrollBar::sub-page:horizontal {
+                background: transparent;
+            }
+            """
+        )
+        self.silence_scroll.valueChanged.connect(
+            self._on_silence_scroll_changed
+        )
+        layout.addWidget(self.silence_scroll)
 
         row3 = QHBoxLayout()
         row3.setSpacing(8)
@@ -2048,12 +2209,188 @@ class TranscodeInterface(QWidget):
         hint.setStyleSheet("color: rgba(128,128,128,0.9);")
         layout.addWidget(hint)
         self.silence_page = page
+        self._refresh_silence_preset_combo()
         self._sync_silence_zoom_ui()
 
     def _on_silence_zoom_slider_changed(self, value: int):
         if getattr(self, "_silence_zoom_syncing", False):
             return
         self.silence_preview.set_zoom_level(value)
+
+    def _on_silence_scroll_changed(self, value: int):
+        if getattr(self, "_silence_zoom_syncing", False):
+            return
+        self.silence_preview.set_view_start(float(value))
+
+    def _current_silence_preset_data(self) -> dict:
+        return {
+            "noise_percent": float(self.silence_noise.value()),
+            "min_silence_ms": int(self.silence_min.value()),
+            "sampling_ms": int(self.silence_sampling.value()),
+            "offset_in_ms": int(self.silence_offset_in.value()),
+            "offset_out_ms": int(self.silence_offset_out.value()),
+            "lock_offset": bool(self.silence_lock.isChecked()),
+            "remap_subtitle": bool(self.silence_remap.isChecked()),
+            "export_format": str(
+                self.silence_export_format.currentData() or "json"
+            ),
+        }
+
+    def _refresh_silence_preset_combo(self, select_name: str = ""):
+        combo = getattr(self, "silence_preset_combo", None)
+        if combo is None:
+            return
+        self._silence_preset_updating = True
+        try:
+            combo.blockSignals(True)
+            combo.clear()
+            for name in self._silence_presets:
+                combo.addItem(name, userData=name)
+            idx = combo.findData(select_name) if select_name else -1
+            if idx < 0:
+                idx = combo.findData(combo.currentData() or "")
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setCurrentIndex(-1)
+            combo.blockSignals(False)
+        finally:
+            self._silence_preset_updating = False
+
+    def _default_silence_preset_name(self) -> str:
+        index = 1
+        while True:
+            name = self.tr("预设 {0}").format(index)
+            if name not in self._silence_presets:
+                return name
+            index += 1
+
+    def _on_save_silence_preset(self):
+        current = ""
+        combo = getattr(self, "silence_preset_combo", None)
+        if combo is not None and combo.currentData():
+            current = str(combo.currentData())
+        name = current or self._default_silence_preset_name()
+        dialog = _PresetNameDialog(
+            self.tr("保存参数预设"), name, self.window()
+        )
+        if not dialog.exec_():
+            return
+        preset_name = dialog.name()
+        if not preset_name:
+            return
+        self._silence_presets[preset_name] = (
+            self._current_silence_preset_data()
+        )
+        try:
+            _save_silence_presets(self._silence_presets)
+        except Exception as e:  # noqa: BLE001
+            self._warn(self.tr("保存预设失败：{0}").format(e))
+            return
+        self._refresh_silence_preset_combo(select_name=preset_name)
+        InfoBar.success(
+            self.tr("已保存预设"),
+            self.tr("参数预设「{0}」已保存").format(preset_name),
+            duration=INFOBAR_DURATION_SUCCESS,
+            position=InfoBarPosition.BOTTOM,
+            parent=self,
+        )
+
+    def _on_delete_silence_preset(self):
+        combo = getattr(self, "silence_preset_combo", None)
+        if combo is None or not combo.currentData():
+            self._warn(self.tr("请先选择要删除的预设"))
+            return
+        name = str(combo.currentData())
+        box = MessageBox(
+            self.tr("删除预设"),
+            self.tr("确定删除参数预设「{0}」吗？").format(name),
+            self.window(),
+        )
+        if not box.exec_():
+            return
+        self._silence_presets.pop(name, None)
+        try:
+            _save_silence_presets(self._silence_presets)
+        except Exception as e:  # noqa: BLE001
+            self._warn(self.tr("删除预设失败：{0}").format(e))
+            return
+        self._refresh_silence_preset_combo()
+        InfoBar.success(
+            self.tr("已删除预设"),
+            self.tr("参数预设「{0}」已删除").format(name),
+            duration=INFOBAR_DURATION_SUCCESS,
+            position=InfoBarPosition.BOTTOM,
+            parent=self,
+        )
+
+    def _on_silence_preset_selected(self, index: int):
+        if getattr(self, "_silence_preset_updating", False):
+            return
+        combo = self.silence_preset_combo
+        name = str(combo.itemData(index) or "") if index >= 0 else ""
+        data = self._silence_presets.get(name)
+        if not data:
+            return
+        widgets = (
+            self.silence_noise,
+            self.silence_min,
+            self.silence_sampling,
+            self.silence_offset_in,
+            self.silence_offset_out,
+            self.silence_lock,
+            self.silence_remap,
+            self.silence_export_format,
+        )
+        previous = [w.blockSignals(True) for w in widgets]
+        self._silence_updating = True
+        try:
+            try:
+                self.silence_noise.setValue(
+                    float(data.get("noise_percent", 1.0))
+                )
+            except (TypeError, ValueError):
+                self.silence_noise.setValue(1.0)
+            try:
+                self.silence_min.setValue(
+                    int(data.get("min_silence_ms", 1000))
+                )
+            except (TypeError, ValueError):
+                self.silence_min.setValue(1000)
+            try:
+                self.silence_sampling.setValue(
+                    int(data.get("sampling_ms", 50))
+                )
+            except (TypeError, ValueError):
+                self.silence_sampling.setValue(50)
+            lock = bool(data.get("lock_offset", False))
+            self.silence_lock.setChecked(lock)
+            self.silence_offset_out.setEnabled(not lock)
+            try:
+                self.silence_offset_in.setValue(
+                    int(data.get("offset_in_ms", 0))
+                )
+            except (TypeError, ValueError):
+                self.silence_offset_in.setValue(0)
+            try:
+                self.silence_offset_out.setValue(
+                    int(data.get("offset_out_ms", 0))
+                )
+            except (TypeError, ValueError):
+                self.silence_offset_out.setValue(0)
+            self.silence_remap.setChecked(
+                bool(data.get("remap_subtitle", False))
+            )
+            fmt = str(data.get("export_format", "json") or "json")
+            fmt_index = self.silence_export_format.findData(fmt)
+            self.silence_export_format.setCurrentIndex(
+                fmt_index if fmt_index >= 0 else 0
+            )
+        finally:
+            self._silence_updating = False
+            for widget, blocked in zip(widgets, previous):
+                widget.blockSignals(blocked)
+        self._schedule_silence_refresh(True)
 
     def _sync_silence_zoom_ui(self):
         if not hasattr(self, "silence_zoom_slider"):
@@ -2074,8 +2411,31 @@ class TranscodeInterface(QWidget):
             self._silence_zoom_syncing = False
         if not has_data:
             self.silence_zoom_label.setText("")
+            if hasattr(self, "silence_scroll"):
+                self.silence_scroll.blockSignals(True)
+                self.silence_scroll.setRange(0, 0)
+                self.silence_scroll.setValue(0)
+                self.silence_scroll.setEnabled(False)
+                self.silence_scroll.blockSignals(False)
             return
         start, end = preview.visible_range()
+        span = max(1.0, end - start)
+        duration = preview._duration()
+        if hasattr(self, "silence_scroll"):
+            self._silence_zoom_syncing = True
+            try:
+                self.silence_scroll.blockSignals(True)
+                max_scroll = max(0, int(round(duration - span)))
+                self.silence_scroll.setRange(0, max_scroll)
+                self.silence_scroll.setPageStep(max(1, int(round(span))))
+                self.silence_scroll.setSingleStep(
+                    max(1, int(round(span / 20.0)))
+                )
+                self.silence_scroll.setValue(int(round(start)))
+                self.silence_scroll.setEnabled(True)
+                self.silence_scroll.blockSignals(False)
+            finally:
+                self._silence_zoom_syncing = False
         zoom = preview.zoom_factor()
         if zoom <= 1.001:
             self.silence_zoom_label.setText(
