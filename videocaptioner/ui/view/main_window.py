@@ -28,7 +28,10 @@ from videocaptioner.ui.view.compress_hub_interface import CompressHubInterface
 from videocaptioner.ui.view.project_downgrade_interface import (
     ProjectDowngradeInterface,
 )
-from videocaptioner.ui.view.transcode_interface import TranscodeInterface
+from videocaptioner.ui.view.transcode_interface import (
+    SilenceInterface,
+    TranscodeInterface,
+)
 from videocaptioner.ui.view.home_interface import HomeInterface
 from videocaptioner.ui.view.llm_logs_interface import LLMLogsInterface
 from videocaptioner.ui.view.setting_interface import SettingInterface
@@ -67,6 +70,7 @@ class MainWindow(FluentWindow):
         self.subtitleExtractInterface = SubtitleExtractInterface(self)
         self.transcodeInterface = TranscodeInterface(self)
         self.compressInterface = CompressHubInterface(self)
+        self.silenceInterface = SilenceInterface(self)
         self.projectDowngradeInterface = ProjectDowngradeInterface(self)
         self.llmLogsInterface = LLMLogsInterface(self)
         # 精准检查字幕页：按需创建，不进左侧导航
@@ -105,6 +109,7 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
         self.addSubInterface(self.transcodeInterface, TranscodeIcon(), self.tr("转码"))
         self.addSubInterface(self.compressInterface, FIF.ZIP_FOLDER, self.tr("压制"))
+        self.addSubInterface(self.silenceInterface, FIF.CUT, self.tr("去气口"))
         self.addSubInterface(
             self.projectDowngradeInterface, FIF.DOCUMENT, self.tr("工程降级")
         )

@@ -10,13 +10,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
+from PyQt5.QtGui import QColor, QKeySequence, QPainter, QPen, QPolygonF
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QScrollBar,
+    QShortcut,
     QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
@@ -1450,11 +1451,20 @@ def _make_track_table(headers: list, widths: list) -> TableWidget:
 class TranscodeInterface(QWidget):
     """转码 / 提取音轨。"""
 
-    def __init__(self, parent=None, video_only: bool = False):
+    def __init__(
+        self, parent=None, video_only: bool = False, silence_only: bool = False
+    ):
         super().__init__(parent=parent)
         self.video_only = video_only
-        self.setObjectName("muxInterface" if video_only else "transcodeInterface")
-        self.setWindowTitle(self.tr("视频压制" if video_only else "转码"))
+        self.silence_only = silence_only
+        if silence_only:
+            self.setObjectName("silenceInterface")
+            self.setWindowTitle(self.tr("去气口"))
+        else:
+            self.setObjectName(
+                "muxInterface" if video_only else "transcodeInterface"
+            )
+            self.setWindowTitle(self.tr("视频压制" if video_only else "转码"))
         self.setAcceptDrops(True)
 
         self.media_info = {}  # mode -> MediaInfo
@@ -1511,6 +1521,9 @@ class TranscodeInterface(QWidget):
 
     # ---------------------------------------------------------------- UI
     def _init_ui(self):
+        if self.silence_only:
+            self._init_silence_only_ui()
+            return
         # 不再整页套滚动区：默认窗口下所有按钮、选项、文件列表和音轨表
         # 全部直接可见；窗口放大只让文件/轨道表格变高，多显示几行。
         layout = QVBoxLayout(self)
@@ -1530,7 +1543,7 @@ class TranscodeInterface(QWidget):
             title = SubtitleLabel(self.tr("转码与音轨提取"), self)
             desc = BodyLabel(
                 self.tr(
-                    "视频 / 音频 / 图片格式互转、提取音轨，以及去气口（自动剪掉音频静音）；"
+                    "视频 / 音频 / 图片格式互转、提取音轨；"
                     "双击轨道行可改输出名称。"
                 ),
                 self,
@@ -1552,8 +1565,6 @@ class TranscodeInterface(QWidget):
         self._build_extract_page()
         self._build_subtitle_page()
         self.silence_page = None
-        if not self.video_only:
-            self._build_silence_page()
 
         page_items = [
             ("video", self.tr("视频转码"), self.video_page),
@@ -1562,8 +1573,6 @@ class TranscodeInterface(QWidget):
             ("subtitle", self.tr("字幕转换"), self.subtitle_page),
             ("extract", self.tr("提取音频"), self.extract_page),
         ]
-        if self.silence_page is not None:
-            page_items.append(("silence", self.tr("去气口"), self.silence_page))
 
         for key, text, page in page_items:
             page.setObjectName(f"transcode_{key}")
@@ -1626,6 +1635,80 @@ class TranscodeInterface(QWidget):
             self.start_btn.setText(self.tr("开始压制"))
             self.start_btn.clicked.disconnect()
             self.start_btn.clicked.connect(self._start)
+
+    def _init_silence_only_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(30, 16, 30, 16)
+        layout.setSpacing(8)
+
+        title = SubtitleLabel(self.tr("去气口"), self)
+        desc = BodyLabel(
+            self.tr(
+                "自动剪掉音频里的静音气口：分析波形、预览切点、试听切分结果并导出音频；"
+                "支持同步重映射字幕。空格仅用于播放 / 暂停。"
+            ),
+            self,
+        )
+        desc.setWordWrap(False)
+        self.title_label = title
+        self.desc_label = desc
+        layout.addWidget(title)
+        layout.addWidget(desc)
+
+        self._build_silence_page()
+        layout.addWidget(self.silence_page, 1)
+
+        out_row = QHBoxLayout()
+        out_row.setSpacing(8)
+        out_row.addWidget(BodyLabel(self.tr("输出目录"), self))
+        self.out_edit = LineEdit(self)
+        self.out_edit.setPlaceholderText(
+            self.tr("留空表示输出到每个源文件所在目录")
+        )
+        self.out_edit.setClearButtonEnabled(True)
+        out_row.addWidget(self.out_edit, 1)
+        out_btn = PushButton(self.tr("选择…"), self, FIF.FOLDER)
+        out_btn.clicked.connect(self._choose_out_dir)
+        out_row.addWidget(out_btn)
+        layout.addLayout(out_row)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        self.progress = ProgressBar(self)
+        self.progress.setValue(0)
+        self.status_label = BodyLabel(self.tr("就绪"), self)
+        self.status_label.setMinimumWidth(260)
+        self.open_btn = PushButton(
+            self.tr("打开输出目录"), self, FIF.FOLDER
+        )
+        self.open_btn.clicked.connect(self._open_output)
+        self.cancel_btn = PushButton(self.tr("取消"), self, FIF.CANCEL)
+        self.cancel_btn.clicked.connect(self._cancel)
+        self.cancel_btn.setVisible(False)
+        action_row.addWidget(self.progress, 1)
+        action_row.addWidget(self.status_label)
+        action_row.addWidget(self.open_btn)
+        action_row.addWidget(self.cancel_btn)
+        layout.addLayout(action_row)
+
+        # 空格只负责播放/暂停，不触发任何已聚焦按钮或控件
+        self._space_shortcut = QShortcut(
+            QKeySequence(Qt.Key_Space), self
+        )
+        self._space_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._space_shortcut.activated.connect(self._on_silence_space)
+
+    def _on_silence_space(self):
+        if not getattr(self, "_silence_play_source", ""):
+            return
+        self._toggle_silence_play()
+
+    def keyPressEvent(self, event):
+        if self.silence_only and event.key() == Qt.Key_Space:
+            self._on_silence_space()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _build_video_page(self):
         page = QWidget(self)
@@ -3490,6 +3573,8 @@ class TranscodeInterface(QWidget):
                 self._schedule_silence_refresh(True, immediate=True)
 
     def _current_mode(self) -> str:
+        if self.silence_only:
+            return "silence"
         if self.video_only:
             return "video"
         page = self.stack.currentWidget()
@@ -4477,7 +4562,8 @@ class TranscodeInterface(QWidget):
         if not jobs:
             return
 
-        self.start_btn.setEnabled(False)
+        if hasattr(self, "start_btn"):
+            self.start_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.progress.setValue(0)
         self.status_label.setText(self.tr("开始处理…"))
@@ -4500,12 +4586,14 @@ class TranscodeInterface(QWidget):
         self.worker.start()
 
     def _all_file_lists(self):
-        widgets = [
-            self.video_files, self.audio_files, self.image_files,
-            self.subtitle_files, self.extract_files,
-        ]
-        if hasattr(self, "silence_files"):
-            widgets.append(self.silence_files)
+        widgets = []
+        for name in (
+            "video_files", "audio_files", "image_files",
+            "subtitle_files", "extract_files", "silence_files",
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widgets.append(widget)
         return widgets
 
     def _cancel(self):
@@ -4540,7 +4628,8 @@ class TranscodeInterface(QWidget):
         cancelled = self.worker is not None and self.worker.token.cancelled
         action = getattr(self, "_silence_running_action", "")
         self._silence_running_action = ""
-        self.start_btn.setEnabled(True)
+        if hasattr(self, "start_btn"):
+            self.start_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         for widget in self._all_file_lists():
             widget.setEnabled(True)
@@ -4690,14 +4779,15 @@ class TranscodeInterface(QWidget):
         if directory and os.path.isdir(directory):
             open_folder(directory)
             return
-        files = (
-            self.video_files.files or self.audio_files.files
-            or self.image_files.files or self.extract_files.files
-            or (
-                self.silence_files.files
-                if hasattr(self, "silence_files") else []
-            )
-        )
+        files = []
+        for name in (
+            "video_files", "audio_files", "image_files",
+            "extract_files", "silence_files",
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None and widget.files:
+                files = widget.files
+                break
         if files:
             open_folder(str(Path(files[0]).parent))
 
@@ -4709,15 +4799,19 @@ class TranscodeInterface(QWidget):
         )
 
     def _current_file_list(self) -> FileListWidget:
-        mapping = {
-            "video": self.video_files,
-            "audio": self.audio_files,
-            "image": self.image_files,
-            "extract": self.extract_files,
-        }
-        if hasattr(self, "silence_files"):
-            mapping["silence"] = self.silence_files
-        return mapping[self._current_mode()]
+        mode = self._current_mode()
+        mapping = {}
+        for key, name in (
+            ("video", "video_files"),
+            ("audio", "audio_files"),
+            ("image", "image_files"),
+            ("extract", "extract_files"),
+            ("silence", "silence_files"),
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                mapping[key] = widget
+        return mapping[mode]
 
     # 页面空白处也支持拖放
     def dragEnterEvent(self, event):
@@ -4773,3 +4867,10 @@ class TranscodeInterface(QWidget):
             self._cleanup_silence_previews()
         except Exception:
             pass
+
+
+class SilenceInterface(TranscodeInterface):
+    """独立「去气口」页面。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent=parent, silence_only=True)
