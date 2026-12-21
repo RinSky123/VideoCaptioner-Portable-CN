@@ -10,6 +10,7 @@
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -459,31 +460,212 @@ def cut_video_by_segments(
 
 
 # ---------------------------------------------------------------------------
+# 音频去气口：按保留段重编码拼接音频
+# ---------------------------------------------------------------------------
+
+AUDIO_CUT_ENCODE_ARGS: Dict[str, List[str]] = {
+    ".mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
+    ".m4a": ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+    ".aac": ["-c:a", "aac", "-b:a", "192k"],
+    ".wav": ["-c:a", "pcm_s16le"],
+    ".flac": ["-c:a", "flac"],
+    ".ogg": ["-c:a", "libvorbis", "-q:a", "5"],
+    ".opus": ["-c:a", "libopus", "-b:a", "128k"],
+    ".wma": ["-c:a", "wmav2", "-b:a", "192k"],
+    ".ac3": ["-c:a", "ac3", "-b:a", "192k"],
+    ".aiff": ["-c:a", "pcm_s16be"],
+    ".mka": ["-c:a", "flac"],
+}
+
+
+def cut_audio_output_ext(src: str) -> str:
+    """去气口输出音频扩展名：尽量沿用原格式，无编码器的格式回退 m4a。"""
+    ext = Path(src).suffix.lower()
+    return ext if ext in AUDIO_CUT_ENCODE_ARGS else ".m4a"
+
+
+def build_cut_analysis(
+    analysis: SilenceAnalysis, keeps: Sequence[Tuple[int, int]]
+) -> SilenceAnalysis:
+    """根据保留段拼接原分析结果，生成切分后音频的波形预览数据。"""
+    duration = 0
+    peaks: List[float] = []
+    rms: List[float] = []
+    src_peaks = list(analysis.peaks or [])
+    src_rms = list(analysis.rms or [])
+    bucket = max(1, int(analysis.peak_bucket_ms or 10))
+    sampling = max(1, int(analysis.sampling_ms or 50))
+
+    def slice_values(values, unit_ms, start_ms, end_ms):
+        if not values:
+            return []
+        i0 = max(0, int(round(start_ms / unit_ms)))
+        i1 = max(i0 + 1, int(round(end_ms / unit_ms)))
+        if i0 >= len(values):
+            return []
+        i1 = min(len(values), i1)
+        return list(values[i0:i1])
+
+    for start, end in keeps:
+        start, end = int(start), int(end)
+        if end <= start:
+            continue
+        duration += end - start
+        if src_peaks:
+            peaks.extend(slice_values(src_peaks, bucket, start, end))
+        if src_rms:
+            rms.extend(slice_values(src_rms, sampling, start, end))
+    if not peaks and rms:
+        peaks = list(rms)
+        bucket = sampling
+    return SilenceAnalysis(
+        path=analysis.path,
+        duration_ms=duration,
+        sampling_ms=sampling,
+        sample_rate=analysis.sample_rate,
+        audio_track_index=analysis.audio_track_index,
+        channel_index=analysis.channel_index,
+        rms=rms,
+        peak=max(peaks) if peaks else float(analysis.peak or 0.0),
+        peaks=peaks,
+        peak_bucket_ms=bucket,
+    )
+
+
+def cut_audio_by_segments(
+    src: str,
+    dst: str,
+    keeps: Sequence[Tuple[int, int]],
+    info=None,
+    audio_ordinal: int = 0,
+    progress: Optional[Callable[[int, str], None]] = None,
+    cancel_token: Optional[CancelToken] = None,
+) -> Path:
+    """按保留段重编码并拼接音频，输出为 dst 指定的音频格式。"""
+    from videocaptioner.core.utils.transcoder import (
+        _finalize_output,
+        _run_ffmpeg,
+        _safe_unlink,
+        _temp_with_suffix,
+        probe_media,
+    )
+
+    segments = [(int(a), int(b)) for a, b in keeps if int(b) > int(a) + 5]
+    if not segments:
+        raise RuntimeError("没有可保留的有声片段，无法切分")
+
+    info = info or probe_media(src)
+    audio_streams = info.audio_streams
+    if not audio_streams:
+        raise RuntimeError("这个文件里没有音频轨")
+    valid_ordinals = {int(s.ordinal) for s in audio_streams}
+    ordinal = int(audio_ordinal)
+    if ordinal not in valid_ordinals:
+        ordinal = int(audio_streams[0].ordinal)
+
+    duration_ms = max(int(info.duration_ms or 0), int(segments[-1][1]))
+    if duration_ms:
+        segments = [
+            (a, min(b, duration_ms)) for a, b in segments if a < duration_ms
+        ]
+        segments = [(a, b) for a, b in segments if b > a + 5]
+    if not segments:
+        raise RuntimeError("没有可保留的有声片段，无法切分")
+
+    dst_path = Path(dst)
+    ext = dst_path.suffix.lower()
+    if ext not in AUDIO_CUT_ENCODE_ARGS:
+        raise ValueError(f"不支持的音频输出格式：{ext}")
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    filter_lines: List[str] = []
+    labels: List[str] = []
+    for idx, (start, end) in enumerate(segments):
+        s_sec, e_sec = start / 1000.0, end / 1000.0
+        filter_lines.append(
+            f"[0:a:{ordinal}]atrim=start={s_sec:.6f}:end={e_sec:.6f},"
+            f"asetpts=PTS-STARTPTS[a{idx}]"
+        )
+        labels.append(f"[a{idx}]")
+    filter_lines.append(
+        f"{''.join(labels)}concat=n={len(segments)}:v=0:a=1[aout]"
+    )
+
+    temp_out = _temp_with_suffix(dst_path, ext)
+    script_fd, script_path = tempfile.mkstemp(
+        prefix="vc_silence_audio_", suffix=".txt"
+    )
+    os.close(script_fd)
+    try:
+        Path(script_path).write_text(
+            ";\n".join(filter_lines), encoding="utf-8"
+        )
+        args = [
+            "-i", str(src),
+            "-filter_complex_script", script_path,
+            "-map", "[aout]",
+            "-vn", "-sn", "-dn",
+            *AUDIO_CUT_ENCODE_ARGS[ext],
+            "-map_metadata", "0",
+            str(temp_out),
+        ]
+        out_duration_ms = sum(b - a for a, b in segments)
+        _run_ffmpeg(args, out_duration_ms, progress, cancel_token)
+        if not temp_out.is_file() or temp_out.stat().st_size <= 0:
+            raise RuntimeError("ffmpeg 没有生成有效的输出音频")
+        return _finalize_output(temp_out, dst_path)
+    except Exception:
+        _safe_unlink(temp_out)
+        raise
+    finally:
+        try:
+            os.unlink(script_path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # 字幕时间轴重映射
 # ---------------------------------------------------------------------------
 
 
-def remap_subtitles_file(src_srt: str, dst_srt: str, keeps: Sequence[Tuple[int, int]]) -> Path:
-    """按保留段把字幕时间轴压缩到新视频的时间线上。"""
-    from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
-    from videocaptioner.core.entities import SubtitleLayoutEnum
+def remap_subtitles_file(
+    src_sub: str, dst_sub: str, keeps: Sequence[Tuple[int, int]]
+) -> Path:
+    """按保留段把字幕时间轴压缩到切分后的新时间线上。
 
-    asr_data = ASRData.from_subtitle_file(str(src_srt))
+    支持 SRT / VTT / ASS / SSA；ASS/SSA 保留原有样式与其余事件字段。
+    """
+    from videocaptioner.core.subtitle.subtitle_convert import (
+        SubtitleCue,
+        _fmt_ass,
+        _parse_time,
+        _write_ass,
+        _write_srt,
+        _write_vtt,
+        decode_subtitle,
+        parse_subtitle,
+    )
+
+    src_path = Path(src_sub)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"字幕文件不存在：{src_sub}")
+    suffix = src_path.suffix.lower()
+
     mapped: List[Tuple[int, int, int]] = []
     offset = 0
     for start, end in keeps:
         mapped.append((int(start), int(end), offset))
         offset += max(0, int(end) - int(start))
 
-    new_segments: List[ASRDataSeg] = []
-    for seg in asr_data.segments:
+    def map_range(start_ms: int, end_ms: int):
         new_start = None
         new_end = None
         for k_start, k_end, new_offset in mapped:
-            if seg.end_time <= k_start or seg.start_time >= k_end:
+            if end_ms <= k_start or start_ms >= k_end:
                 continue
-            a = max(seg.start_time, k_start)
-            b = min(seg.end_time, k_end)
+            a = max(start_ms, k_start)
+            b = min(end_ms, k_end)
             if b <= a:
                 continue
             mapped_a = new_offset + (a - k_start)
@@ -492,22 +674,84 @@ def remap_subtitles_file(src_srt: str, dst_srt: str, keeps: Sequence[Tuple[int, 
                 new_start = mapped_a
             new_end = mapped_b
         if new_start is None or new_end is None:
-            continue
+            return None
         if new_end <= new_start:
             new_end = new_start + 1
-        new_segments.append(
-            ASRDataSeg(
-                text=seg.text,
-                start_time=int(new_start),
-                end_time=int(new_end),
-                translated_text=seg.translated_text,
-            )
-        )
-    out = Path(dst_srt)
+        return int(new_start), int(new_end)
+
+    out = Path(dst_sub)
     out.parent.mkdir(parents=True, exist_ok=True)
-    ASRData(new_segments).to_srt(
-        save_path=str(out), layout=SubtitleLayoutEnum.ONLY_ORIGINAL
-    )
+
+    if suffix in (".ass", ".ssa"):
+        raw = src_path.read_bytes()
+        text, _ = decode_subtitle(raw, "auto")
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        events = re.search(r"\[Events\]", normalized, re.IGNORECASE)
+        if events:
+            prefix = normalized[:events.end()]
+            rest = normalized[events.end():]
+            fields: List[str] = []
+            out_lines: List[str] = []
+            for line in rest.split("\n"):
+                stripped = line.strip()
+                if stripped.lower().startswith("format:") and not fields:
+                    fields = [
+                        part.strip().lower()
+                        for part in stripped.split(":", 1)[1].split(",")
+                    ]
+                    out_lines.append(line)
+                    continue
+                if stripped.lower().startswith("dialogue:"):
+                    if not fields:
+                        fields = [
+                            "layer", "start", "end", "style", "name",
+                            "marginl", "marginr", "marginv", "effect", "text",
+                        ]
+                    try:
+                        parts = line.split(",", len(fields) - 1)
+                        si = fields.index("start")
+                        ei = fields.index("end")
+                        start_ms = _parse_time(parts[si])
+                        end_ms = _parse_time(parts[ei])
+                    except (ValueError, IndexError):
+                        out_lines.append(line)
+                        continue
+                    rng = map_range(start_ms, end_ms)
+                    if rng is None:
+                        continue
+                    parts[si] = _fmt_ass(rng[0])
+                    parts[ei] = _fmt_ass(rng[1])
+                    out_lines.append(",".join(parts))
+                else:
+                    out_lines.append(line)
+            content = prefix + "\n".join(out_lines)
+            temp = out.with_name(out.name + ".vctmp")
+            try:
+                temp.write_text(content, encoding="utf-8")
+                temp.replace(out)
+            finally:
+                temp.unlink(missing_ok=True)
+            return out
+
+    cues, _, _ = parse_subtitle(str(src_path), "auto")
+    new_cues: List[SubtitleCue] = []
+    for cue in cues:
+        rng = map_range(cue.start_ms, cue.end_ms)
+        if rng is None:
+            continue
+        new_cues.append(SubtitleCue(rng[0], rng[1], cue.text))
+    if suffix == ".vtt":
+        content = _write_vtt(new_cues)
+    elif suffix in (".ass", ".ssa"):
+        content = _write_ass(new_cues)
+    else:
+        content = _write_srt(new_cues)
+    temp = out.with_name(out.name + ".vctmp")
+    try:
+        temp.write_text(content, encoding="utf-8")
+        temp.replace(out)
+    finally:
+        temp.unlink(missing_ok=True)
     return out
 
 

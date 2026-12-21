@@ -6,8 +6,9 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtCore import QPointF, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
+from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -55,6 +56,9 @@ from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.silence_cutter import (
     _clock as _fmt_clock,
     analyze_audio_rms,
+    build_cut_analysis,
+    cut_audio_by_segments,
+    cut_audio_output_ext,
     cut_video_by_segments,
     detect_silence_gaps,
     export_cut_points,
@@ -322,12 +326,15 @@ class SilencePreviewWidget(QWidget):
         self._analysis = None
         self._gaps = []
         self._noise_percent = 1.0
-        self._message = "添加视频后自动显示音频波形与静音切点"
+        self._message = "添加音频后自动显示音频波形与静音切点"
         self._zoom = 1.0
         self._view_start_ms = 0.0
         self._dragging = False
         self._drag_x = 0.0
         self._drag_start_ms = 0.0
+        self._result_mode = False
+        self._splice_points = []
+        self._play_position_ms = None
         self.setMinimumHeight(160)
         self.setMaximumHeight(200)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -457,8 +464,34 @@ class SilencePreviewWidget(QWidget):
         self._zoom = 1.0
         self._view_start_ms = 0.0
         self._dragging = False
+        self._result_mode = False
+        self._splice_points = []
+        self._play_position_ms = None
         if changed:
             self.viewChanged.emit()
+        self.update()
+
+    def is_result_mode(self) -> bool:
+        return self._result_mode
+
+    def set_result(self, analysis, splice_points):
+        """显示切分后的波形，并在拼接位置画切点标记。"""
+        self._analysis = analysis
+        self._result_mode = True
+        self._splice_points = [int(p) for p in (splice_points or [])]
+        self._gaps = []
+        self._noise_percent = 1.0
+        self._zoom = 1.0
+        self._view_start_ms = 0.0
+        self._dragging = False
+        self._play_position_ms = 0.0
+        self.viewChanged.emit()
+        self.update()
+
+    def set_play_position(self, position_ms):
+        self._play_position_ms = (
+            None if position_ms is None else max(0.0, float(position_ms))
+        )
         self.update()
 
     def set_data(self, analysis, gaps, noise_percent: float):
@@ -469,9 +502,14 @@ class SilencePreviewWidget(QWidget):
             and previous.path == analysis.path
             and previous.duration_ms == analysis.duration_ms
         )
+        was_result = self._result_mode
         self._analysis = analysis
         self._gaps = list(gaps or [])
         self._noise_percent = float(noise_percent)
+        self._result_mode = False
+        self._splice_points = []
+        if was_result:
+            self._play_position_ms = 0.0
         if not same_media:
             self._zoom = 1.0
             self._view_start_ms = 0.0
@@ -605,20 +643,21 @@ class SilencePreviewWidget(QWidget):
             chunk = peaks[i0:i1]
             return max(chunk) if chunk else 0.0
 
-        # 静音区间底色
-        painter.save()
-        painter.setClipRect(plot)
-        for start, end in self._gaps:
-            if end <= vstart or start >= vend:
-                continue
-            x0 = max(plot.left(), x_of(max(0, start)))
-            x1 = min(plot.right(), x_of(min(duration, end)))
-            if x1 > x0:
-                painter.fillRect(
-                    QRectF(x0, plot.top(), x1 - x0, plot.height()),
-                    QColor(245, 166, 35, 46 if dark else 44),
-                )
-        painter.restore()
+        # 静音区间底色（切分结果视图不显示原静音区间）
+        if not self._result_mode:
+            painter.save()
+            painter.setClipRect(plot)
+            for start, end in self._gaps:
+                if end <= vstart or start >= vend:
+                    continue
+                x0 = max(plot.left(), x_of(max(0, start)))
+                x1 = min(plot.right(), x_of(min(duration, end)))
+                if x1 > x0:
+                    painter.fillRect(
+                        QRectF(x0, plot.top(), x1 - x0, plot.height()),
+                        QColor(245, 166, 35, 46 if dark else 44),
+                    )
+            painter.restore()
 
         # 峰值圆角波形条：与检查字幕面板同款
         # （8px 间距、4px 圆头竖条、#28F08B，按绝对时间网格取样）
@@ -656,66 +695,101 @@ class SilencePreviewWidget(QWidget):
             )
         painter.setRenderHint(QPainter.Antialiasing, True)
 
-        # 阈值线
-        ty = wave_cy - min(
-            (wave_h - 6) / 2.0, threshold * (wave_h - 6) / 2.0
-        )
-        painter.setPen(
-            QPen(
-                QColor("#FF5A5F") if dark else QColor("#D93025"),
-                1.2,
-                Qt.DashLine,
-            )
-        )
-        painter.drawLine(QPointF(plot.left(), ty), QPointF(plot.right(), ty))
         font = painter.font()
         font.setPixelSize(11)
         painter.setFont(font)
-        painter.setPen(QColor("#FF7A7F") if dark else QColor("#C5221F"))
-        painter.drawText(
-            QRectF(plot.left() + 4, max(0.0, ty - 16), 100, 14),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            f"阈值 {self._noise_percent:g}%",
-        )
+        if not self._result_mode:
+            # 阈值线
+            ty = wave_cy - min(
+                (wave_h - 6) / 2.0, threshold * (wave_h - 6) / 2.0
+            )
+            painter.setPen(
+                QPen(
+                    QColor("#FF5A5F") if dark else QColor("#D93025"),
+                    1.2,
+                    Qt.DashLine,
+                )
+            )
+            painter.drawLine(QPointF(plot.left(), ty), QPointF(plot.right(), ty))
+            painter.setPen(QColor("#FF7A7F") if dark else QColor("#C5221F"))
+            painter.drawText(
+                QRectF(plot.left() + 4, max(0.0, ty - 16), 100, 14),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                f"阈值 {self._noise_percent:g}%",
+            )
 
-        # 静音分界线与编号
-        gap_color = QColor("#FFC53D") if dark else QColor("#B26A00")
-        if self._gaps:
-            painter.save()
-            painter.setClipRect(plot)
-            painter.setPen(QPen(gap_color, 1.2))
-            for idx, (start, end) in enumerate(self._gaps, 1):
-                if end <= vstart or start >= vend:
-                    continue
-                x0 = x_of(max(0, min(duration, start)))
-                x1 = x_of(max(0, min(duration, end)))
-                painter.drawLine(
-                    QPointF(x0, plot.top()), QPointF(x0, plot.bottom())
-                )
-                painter.drawLine(
-                    QPointF(x1, plot.top()), QPointF(x1, plot.bottom())
-                )
-                vis_x0 = max(plot.left(), x0)
-                vis_x1 = min(plot.right(), x1)
-                vis_w = vis_x1 - vis_x0
-                if vis_w >= 18.0:
-                    label = str(idx)
-                    if vis_w >= 78.0:
-                        label = (
-                            f"{idx} 剪{max(0, end - start) / 1000.0:.1f}s"
+            # 静音分界线与编号
+            gap_color = QColor("#FFC53D") if dark else QColor("#B26A00")
+            if self._gaps:
+                painter.save()
+                painter.setClipRect(plot)
+                painter.setPen(QPen(gap_color, 1.2))
+                for idx, (start, end) in enumerate(self._gaps, 1):
+                    if end <= vstart or start >= vend:
+                        continue
+                    x0 = x_of(max(0, min(duration, start)))
+                    x1 = x_of(max(0, min(duration, end)))
+                    painter.drawLine(
+                        QPointF(x0, plot.top()), QPointF(x0, plot.bottom())
+                    )
+                    painter.drawLine(
+                        QPointF(x1, plot.top()), QPointF(x1, plot.bottom())
+                    )
+                    vis_x0 = max(plot.left(), x0)
+                    vis_x1 = min(plot.right(), x1)
+                    vis_w = vis_x1 - vis_x0
+                    if vis_w >= 18.0:
+                        label = str(idx)
+                        if vis_w >= 78.0:
+                            label = (
+                                f"{idx} 剪{max(0, end - start) / 1000.0:.1f}s"
+                            )
+                        painter.setPen(gap_color)
+                        painter.drawText(
+                            QRectF(
+                                vis_x0 + 3,
+                                plot.top() + 2,
+                                max(16.0, vis_w - 6),
+                                14,
+                            ),
+                            Qt.AlignLeft | Qt.AlignVCenter,
+                            label,
                         )
-                    painter.setPen(gap_color)
+                painter.restore()
+        else:
+            # 切分后的拼接点标记
+            splice_color = QColor("#FFC53D") if dark else QColor("#B26A00")
+            if self._splice_points:
+                painter.save()
+                painter.setClipRect(plot)
+                for idx, point in enumerate(self._splice_points, 1):
+                    if point <= vstart or point >= vend:
+                        continue
+                    x = x_of(point)
+                    painter.setPen(QPen(splice_color, 1.6))
+                    painter.drawLine(
+                        QPointF(x, plot.top()), QPointF(x, plot.bottom())
+                    )
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(splice_color)
+                    painter.drawPolygon(
+                        QPolygonF([
+                            QPointF(x, plot.top() + 1),
+                            QPointF(x - 5, plot.top() + 10),
+                            QPointF(x + 5, plot.top() + 10),
+                        ])
+                    )
+                    painter.setPen(splice_color)
+                    label = f"切点 {idx}"
+                    lx = x + 7
+                    if lx + 58 > plot.right():
+                        lx = max(plot.left() + 2, x - 62)
                     painter.drawText(
-                        QRectF(
-                            vis_x0 + 3,
-                            plot.top() + 2,
-                            max(16.0, vis_w - 6),
-                            14,
-                        ),
+                        QRectF(lx, plot.top() + 2, 60, 14),
                         Qt.AlignLeft | Qt.AlignVCenter,
                         label,
                     )
-            painter.restore()
+                painter.restore()
 
         # 时间刻度
         step = self._tick_step(span, plot.width())
@@ -746,6 +820,19 @@ class SilencePreviewWidget(QWidget):
                 painter.drawText(rect, align | Qt.AlignVCenter, text)
             ms += step
             tick_count += 1
+
+        # 播放位置线
+        if self._play_position_ms is not None:
+            pms = max(0.0, min(float(duration), float(self._play_position_ms)))
+            if vstart <= pms <= vend:
+                px = x_of(pms)
+                painter.setPen(QPen(QColor("#FF7A45"), 1.8))
+                painter.drawLine(
+                    QPointF(px, plot.top()), QPointF(px, plot.bottom())
+                )
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#FF7A45"))
+                painter.drawEllipse(QPointF(px, plot.top() + 4), 3.2, 3.2)
         painter.end()
 
 
@@ -753,6 +840,7 @@ class _RunThread(QThread):
     progress = pyqtSignal(int, str)
     file_done = pyqtSignal(str, bool, str)
     done = pyqtSignal(list, list)
+    silence_cut_done = pyqtSignal(object)
 
     def __init__(self, jobs: list, out_dir: str):
         super().__init__()
@@ -893,38 +981,53 @@ class _RunThread(QThread):
         return []
 
     def _run_silence_job(self, job: dict):
-        """去气口：分析静音后剪成新视频，或导出切点文件。"""
+        """去气口：分析静音后切分音频，或导出切点文件。"""
         kind = job["kind"]
         src = job["src"]
         info = probe_media(src)
         streams = info.audio_streams
         if not streams:
             raise RuntimeError("这个文件里没有音频轨")
-        track = job.get("audio_track", 0)
-        if not (0 <= track < len(streams)):
-            track = 0
-        stream = streams[track]
+        track_ordinal = int(job.get("audio_track", 0) or 0)
+        stream = next(
+            (st for st in streams if int(st.ordinal) == track_ordinal),
+            streams[0],
+        )
+        track = streams.index(stream)
         channels = max(1, int(stream.channels or 1))
         channel = max(0, min(int(job.get("channel", 0)), channels - 1))
+        sampling_ms = int(job.get("sampling_ms", 50))
 
-        self.progress.emit(2, f"正在分析音频：{Path(src).name}")
-
-        def analyze_progress(pct: int, _msg: str):
-            self.progress.emit(
-                max(2, min(35, int(2 + pct * 0.33))),
-                f"正在分析音频：{pct}%",
-            )
-
-        analysis = analyze_audio_rms(
-            src,
-            sampling_ms=int(job.get("sampling_ms", 50)),
-            audio_track_index=stream.ordinal,
-            channel_index=channel,
-            duration_ms=info.duration_ms,
-            channel_count=channels,
-            progress=analyze_progress,
-            cancel_token=self.token,
+        cached = job.get("analysis")
+        reuse = (
+            cached is not None
+            and str(getattr(cached, "path", "")) == str(src)
+            and int(getattr(cached, "sampling_ms", 0) or 0) == sampling_ms
+            and int(getattr(cached, "audio_track_index", -1)) == int(stream.ordinal)
+            and int(getattr(cached, "channel_index", -1)) == channel
         )
+        if reuse:
+            analysis = cached
+            self.progress.emit(8, f"正在切分：{Path(src).name}")
+        else:
+            self.progress.emit(2, f"正在分析音频：{Path(src).name}")
+
+            def analyze_progress(pct: int, _msg: str):
+                self.progress.emit(
+                    max(2, min(35, int(2 + pct * 0.33))),
+                    f"正在分析音频：{pct}%",
+                )
+
+            analysis = analyze_audio_rms(
+                src,
+                sampling_ms=sampling_ms,
+                audio_track_index=stream.ordinal,
+                channel_index=channel,
+                duration_ms=info.duration_ms,
+                channel_count=channels,
+                progress=analyze_progress,
+                cancel_token=self.token,
+            )
         gaps = detect_silence_gaps(
             analysis,
             noise_percent=float(job.get("noise_percent", 1.0)),
@@ -941,7 +1044,7 @@ class _RunThread(QThread):
         params = {
             "noise_percent": job.get("noise_percent", 1.0),
             "min_silence_ms": job.get("min_silence_ms", 1000),
-            "sampling_ms": job.get("sampling_ms", 50),
+            "sampling_ms": sampling_ms,
             "offset_in_ms": job.get("offset_in_ms", 0),
             "offset_out_ms": job.get("offset_out_ms", 0),
             "audio_track": track + 1,
@@ -964,34 +1067,59 @@ class _RunThread(QThread):
             self.progress.emit(100, "完成")
             return [(str(p), []) for p in saved]
 
-        if not info.video_streams:
-            raise RuntimeError("这个文件里没有视频轨，无法剪成新视频")
-        dst = unique_path(out_root / f"{stem}_去气口.mp4")
-        cut_progress_start = 35
+        ext = cut_audio_output_ext(src)
+        dst = unique_path(out_root / f"{stem}_去气口{ext}")
+        cut_progress_start = 8 if reuse else 35
 
         def cut_progress(pct: int, _msg: str):
-            overall = cut_progress_start + int(pct * (100 - cut_progress_start) / 100)
-            self.progress.emit(overall, f"正在剪辑：{pct}%")
+            overall = cut_progress_start + int(
+                pct * (100 - cut_progress_start) / 100
+            )
+            self.progress.emit(overall, f"正在切分：{pct}%")
 
-        path = cut_video_by_segments(
+        path = cut_audio_by_segments(
             src,
             str(dst),
             keeps,
             info=info,
+            audio_ordinal=stream.ordinal,
             progress=cut_progress,
             cancel_token=self.token,
         )
         notes = []
-        if job.get("remap_subtitle"):
-            sibling = Path(src).with_suffix(".srt")
-            if sibling.is_file():
-                sub_dst = unique_path(Path(path).with_suffix(".srt"))
-                remap_subtitles_file(str(sibling), str(sub_dst), keeps)
-                notes.append("已同步重映射字幕：" + sub_dst.name)
-            else:
-                notes.append("未找到同名字幕文件，跳过字幕重映射")
+        sub_dst = None
+        sub_src = str(job.get("subtitle_file") or "")
+        if sub_src:
+            if not Path(sub_src).is_file():
+                raise RuntimeError(f"字幕文件不存在：{sub_src}")
+            sub_ext = Path(sub_src).suffix.lower() or ".srt"
+            sub_dst = unique_path(out_root / f"{stem}_去气口{sub_ext}")
+            remap_subtitles_file(sub_src, str(sub_dst), keeps)
+            notes.append("已同步字幕：" + sub_dst.name)
+
+        splice_points = []
+        acc = 0
+        for k_start, k_end in keeps[:-1]:
+            acc += max(0, int(k_end) - int(k_start))
+            splice_points.append(acc)
+        result_analysis = build_cut_analysis(analysis, keeps)
+        payload = {
+            "src": src,
+            "output_path": str(path),
+            "subtitle_path": str(sub_dst) if sub_dst else "",
+            "keeps": [(int(a), int(b)) for a, b in keeps],
+            "gaps": [(int(a), int(b)) for a, b in gaps],
+            "splice_points": splice_points,
+            "result_analysis": result_analysis,
+            "result_duration_ms": int(result_analysis.duration_ms),
+            "original_duration_ms": int(analysis.duration_ms),
+        }
+        self.silence_cut_done.emit(payload)
         self.progress.emit(100, "完成")
-        return [(str(path), notes)]
+        saved = [(str(path), notes)]
+        if sub_dst is not None:
+            saved.append((str(sub_dst), []))
+        return saved
 
     def run(self):
         saved = []
@@ -1308,6 +1436,12 @@ class TranscodeInterface(QWidget):
         self._silence_updating = False
         self._silence_presets = _load_silence_presets()
         self._silence_preset_updating = False
+        self._silence_result = None
+        self._silence_subtitle_path = ""
+        self._silence_play_source = ""
+        self._silence_play_duration = 0
+        self._silence_play_syncing = False
+        self._silence_play_error_shown = False
         self._silence_timer = QTimer(self)
         self._silence_timer.setSingleShot(True)
         self._silence_timer.setInterval(180)
@@ -1337,7 +1471,7 @@ class TranscodeInterface(QWidget):
             title = SubtitleLabel(self.tr("转码与音轨提取"), self)
             desc = BodyLabel(
                 self.tr(
-                    "视频 / 音频 / 图片格式互转、提取音轨，以及去气口（自动剪掉静音）；"
+                    "视频 / 音频 / 图片格式互转、提取音轨，以及去气口（自动剪掉音频静音）；"
                     "双击轨道行可改输出名称。"
                 ),
                 self,
@@ -1881,7 +2015,7 @@ class TranscodeInterface(QWidget):
         layout.setSpacing(6)
 
         self.silence_files = FileListWidget(
-            self.tr("添加视频"), VIDEO_EXTS, True, page
+            self.tr("添加音频"), AUDIO_EXTS, True, page
         )
         self.silence_files.changed.connect(self._on_silence_files_changed)
         self.silence_files.selection_changed.connect(
@@ -1972,13 +2106,30 @@ class TranscodeInterface(QWidget):
         )
         row1.addWidget(self.silence_sampling)
         row1.addStretch(1)
-        self.silence_remap = CheckBox(
-            self.tr("同步字幕 (.srt)"), page
+        row1.addWidget(BodyLabel(self.tr("字幕"), page))
+        self.silence_sub_btn = PushButton(
+            self.tr("选择字幕"), page, FIF.ADD
         )
-        self.silence_remap.setToolTip(
-            self.tr("剪成新视频时，把同目录同名字幕的时间轴一起压缩到新时间线上")
+        self.silence_sub_btn.setToolTip(
+            self.tr("选择要一起切气口的字幕文件（SRT / ASS / SSA / VTT）")
         )
-        row1.addWidget(self.silence_remap)
+        self.silence_sub_btn.clicked.connect(
+            self._choose_silence_subtitle
+        )
+        row1.addWidget(self.silence_sub_btn)
+        self.silence_sub_label = CaptionLabel(self.tr("未选择"), page)
+        self.silence_sub_label.setFixedWidth(120)
+        self.silence_sub_label.setStyleSheet(
+            "color: rgba(128,128,128,0.9);"
+        )
+        row1.addWidget(self.silence_sub_label)
+        self.silence_sub_clear = ToolButton(FIF.CANCEL, page)
+        self.silence_sub_clear.setToolTip(self.tr("取消字幕"))
+        self.silence_sub_clear.setVisible(False)
+        self.silence_sub_clear.clicked.connect(
+            self._clear_silence_subtitle
+        )
+        row1.addWidget(self.silence_sub_clear)
         layout.addLayout(row1)
 
         # 参数第二行：前后偏移 / 音轨 / 声道
@@ -2045,7 +2196,7 @@ class TranscodeInterface(QWidget):
         self.silence_zoom_slider = Slider(Qt.Horizontal, page)
         self.silence_zoom_slider.setRange(0, 1000)
         self.silence_zoom_slider.setValue(0)
-        self.silence_zoom_slider.setFixedWidth(150)
+        self.silence_zoom_slider.setFixedWidth(130)
         self.silence_zoom_slider.setToolTip(
             self.tr("拖动缩放波形，查看每段静音的切点")
         )
@@ -2071,11 +2222,32 @@ class TranscodeInterface(QWidget):
         )
         zoom_row.addWidget(self.silence_zoom_label)
         zoom_row.addStretch(1)
-        zoom_hint = CaptionLabel(
-            self.tr("滚轮缩放 · 拖动平移 · 双击复位"), page
+        self.silence_play_btn = PushButton(
+            self.tr("播放"), page, FIF.PLAY
         )
-        zoom_hint.setStyleSheet("color: rgba(128,128,128,0.9);")
-        zoom_row.addWidget(zoom_hint)
+        self.silence_play_btn.setFixedWidth(82)
+        self.silence_play_btn.setEnabled(False)
+        self.silence_play_btn.setToolTip(
+            self.tr("播放当前预览的音频，确认切分处是否正常")
+        )
+        self.silence_play_btn.clicked.connect(self._toggle_silence_play)
+        zoom_row.addWidget(self.silence_play_btn)
+        self.silence_play_slider = Slider(Qt.Horizontal, page)
+        self.silence_play_slider.setRange(0, 1000)
+        self.silence_play_slider.setMinimumWidth(110)
+        self.silence_play_slider.setMaximumWidth(180)
+        self.silence_play_slider.setEnabled(False)
+        self.silence_play_slider.valueChanged.connect(
+            self._on_silence_play_slider_changed
+        )
+        zoom_row.addWidget(self.silence_play_slider)
+        self.silence_play_time = CaptionLabel(
+            "00:00.000 / 00:00.000", page
+        )
+        self.silence_play_time.setStyleSheet(
+            "color: rgba(128,128,128,0.95);"
+        )
+        zoom_row.addWidget(self.silence_play_time)
         layout.addLayout(zoom_row)
 
         self.silence_preview = SilencePreviewWidget(page)
@@ -2133,6 +2305,19 @@ class TranscodeInterface(QWidget):
         )
         row3.addWidget(self.silence_stats, 1)
 
+        self.silence_back_btn = PushButton(
+            self.tr("返回原音频"), page, FIF.RETURN
+        )
+        self.silence_back_btn.setToolTip(
+            self.tr("回到原音频波形，调整参数后可重新切分")
+        )
+        self.silence_back_btn.setFixedWidth(112)
+        self.silence_back_btn.setVisible(False)
+        self.silence_back_btn.clicked.connect(
+            self._on_silence_back_to_original
+        )
+        row3.addWidget(self.silence_back_btn)
+
         self.silence_export_format = ComboBox(page)
         self.silence_export_format.addItem(
             self.tr("JSON + TXT 切点包"), userData="json"
@@ -2153,7 +2338,7 @@ class TranscodeInterface(QWidget):
             self.tr("导出切点"), page, FIF.SAVE
         )
         self.silence_export_btn.setToolTip(
-            self.tr("只导出静音区间和保留段的切点文件，不重新编码视频")
+            self.tr("只导出静音区间和保留段的切点文件，不重新编码音频")
         )
         self.silence_export_btn.clicked.connect(
             lambda: self._start_silence("export")
@@ -2161,10 +2346,10 @@ class TranscodeInterface(QWidget):
         row3.addWidget(self.silence_export_btn)
 
         self.silence_cut_btn = PrimaryPushButton(
-            self.tr("剪成新视频"), page, FIF.CUT
+            self.tr("开始切分"), page, FIF.CUT
         )
         self.silence_cut_btn.setToolTip(
-            self.tr("按当前切点剪掉静音，重编码生成带 _去气口 后缀的新视频")
+            self.tr("按当前切点剪掉静音，生成带 _去气口 后缀的音频并在波形中预览试听")
         )
         self.silence_cut_btn.clicked.connect(
             lambda: self._start_silence("cut")
@@ -2200,8 +2385,10 @@ class TranscodeInterface(QWidget):
 
         hint = CaptionLabel(
             self.tr(
-                "先选视频（可多选）→ 自动分析静音并预览切点 → 调整阈值/偏移后"
-                "「剪成新视频」或「导出切点」。批量剪辑时所有文件使用同一套参数。"
+                "仅支持音频文件：添加音频（可选字幕一起切）→ 自动分析静音并预览切点 → "
+                "调整阈值/偏移后「开始切分」→ 在下方波形试听切分结果；"
+                "发现异常可点「返回原音频」调整参数重新切分。"
+                "波形支持滚轮缩放、拖动平移、双击复位。"
             ),
             page,
         )
@@ -2209,6 +2396,21 @@ class TranscodeInterface(QWidget):
         hint.setStyleSheet("color: rgba(128,128,128,0.9);")
         layout.addWidget(hint)
         self.silence_page = page
+        self.silence_player = QMediaPlayer(self)
+        self.silence_player.setVolume(80)
+        self.silence_player.positionChanged.connect(
+            self._on_silence_play_position
+        )
+        self.silence_player.durationChanged.connect(
+            self._on_silence_play_duration
+        )
+        self.silence_player.stateChanged.connect(
+            self._on_silence_play_state
+        )
+        self.silence_player.mediaStatusChanged.connect(
+            self._on_silence_media_status
+        )
+        self.silence_player.error.connect(self._on_silence_play_error)
         self._refresh_silence_preset_combo()
         self._sync_silence_zoom_ui()
 
@@ -2230,7 +2432,6 @@ class TranscodeInterface(QWidget):
             "offset_in_ms": int(self.silence_offset_in.value()),
             "offset_out_ms": int(self.silence_offset_out.value()),
             "lock_offset": bool(self.silence_lock.isChecked()),
-            "remap_subtitle": bool(self.silence_remap.isChecked()),
             "export_format": str(
                 self.silence_export_format.currentData() or "json"
             ),
@@ -2339,7 +2540,6 @@ class TranscodeInterface(QWidget):
             self.silence_offset_in,
             self.silence_offset_out,
             self.silence_lock,
-            self.silence_remap,
             self.silence_export_format,
         )
         previous = [w.blockSignals(True) for w in widgets]
@@ -2378,9 +2578,6 @@ class TranscodeInterface(QWidget):
                 )
             except (TypeError, ValueError):
                 self.silence_offset_out.setValue(0)
-            self.silence_remap.setChecked(
-                bool(data.get("remap_subtitle", False))
-            )
             fmt = str(data.get("export_format", "json") or "json")
             fmt_index = self.silence_export_format.findData(fmt)
             self.silence_export_format.setCurrentIndex(
@@ -2391,6 +2588,272 @@ class TranscodeInterface(QWidget):
             for widget, blocked in zip(widgets, previous):
                 widget.blockSignals(blocked)
         self._schedule_silence_refresh(True)
+
+    # ---- 字幕选择 ----
+    def _choose_silence_subtitle(self):
+        src = self._current_silence_source()
+        start_dir = str(Path(src).parent) if src else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr("选择字幕文件"),
+            start_dir,
+            self.tr("字幕文件 (*.srt *.ass *.ssa *.vtt)"),
+        )
+        if not path:
+            return
+        self._silence_subtitle_path = path
+        self._update_silence_subtitle_ui()
+
+    def _clear_silence_subtitle(self):
+        self._silence_subtitle_path = ""
+        self._update_silence_subtitle_ui()
+
+    def _update_silence_subtitle_ui(self):
+        if not hasattr(self, "silence_sub_label"):
+            return
+        path = self._silence_subtitle_path
+        if path and Path(path).is_file():
+            name = Path(path).name
+            display = name if len(name) <= 16 else name[:13] + "…"
+            self.silence_sub_label.setText(display)
+            self.silence_sub_label.setToolTip(path)
+            self.silence_sub_btn.setText(self.tr("更换字幕"))
+            self.silence_sub_clear.setVisible(True)
+        else:
+            self._silence_subtitle_path = ""
+            self.silence_sub_label.setText(self.tr("未选择"))
+            self.silence_sub_label.setToolTip("")
+            self.silence_sub_btn.setText(self.tr("选择字幕"))
+            self.silence_sub_clear.setVisible(False)
+
+    # ---- 切分结果与播放 ----
+    def _leave_silence_result_view(self):
+        if not hasattr(self, "silence_back_btn"):
+            return
+        if self._silence_result is None and not self.silence_preview.is_result_mode():
+            return
+        self._silence_result = None
+        self._stop_silence_playback(clear_media=True)
+        self.silence_back_btn.setVisible(False)
+        self.silence_cut_btn.setText(self.tr("开始切分"))
+
+    def _on_silence_back_to_original(self):
+        if self._silence_analysis is None:
+            return
+        self._apply_silence_gaps(self._silence_analysis)
+
+    def _on_silence_cut_done(self, payload):
+        if not payload or not hasattr(self, "silence_preview"):
+            return
+        src = str(payload.get("src") or "")
+        if src != self._current_silence_source():
+            return
+        self._silence_result = payload
+        self.silence_preview.set_result(
+            payload.get("result_analysis"),
+            payload.get("splice_points", []),
+        )
+        self.silence_back_btn.setVisible(True)
+        self.silence_cut_btn.setText(self.tr("重新切分"))
+        result_duration = int(payload.get("result_duration_ms", 0))
+        points = len(payload.get("splice_points", []) or [])
+        self.silence_stats.setText(
+            self.tr("切分完成：{0} · {1} 个切点").format(
+                _fmt_clock(result_duration), points
+            )
+        )
+        self._load_silence_media(
+            str(payload.get("output_path") or ""), result_duration
+        )
+        self._update_silence_buttons()
+
+    def _ensure_silence_media(self, path, duration_ms, force: bool = False):
+        if not hasattr(self, "silence_player"):
+            return
+        path = str(path or "")
+        if not path or not Path(path).is_file():
+            return
+        if (
+            not force
+            and self._silence_play_source == path
+            and self.silence_player.mediaStatus() != QMediaPlayer.NoMedia
+        ):
+            if duration_ms and int(duration_ms) != self._silence_play_duration:
+                self._silence_play_duration = int(duration_ms)
+                self._sync_silence_play_range()
+            return
+        self._load_silence_media(path, duration_ms)
+
+    def _load_silence_media(self, path, duration_ms):
+        if not hasattr(self, "silence_player"):
+            return
+        path = str(path or "")
+        if not path or not Path(path).is_file():
+            return
+        self._stop_silence_playback(clear_media=False)
+        self._silence_play_source = path
+        self._silence_play_duration = max(1, int(duration_ms or 0))
+        self._silence_play_error_shown = False
+        self._sync_silence_play_range()
+        self.silence_player.setMedia(
+            QMediaContent(QUrl.fromLocalFile(path))
+        )
+        self.silence_play_btn.setEnabled(True)
+        self.silence_play_slider.setEnabled(True)
+
+    def _sync_silence_play_range(self):
+        if not hasattr(self, "silence_play_slider"):
+            return
+        dur = max(1, int(self._silence_play_duration or 0))
+        self._silence_play_syncing = True
+        try:
+            self.silence_play_slider.setRange(0, dur)
+            self.silence_play_slider.setValue(0)
+        finally:
+            self._silence_play_syncing = False
+        self.silence_play_time.setText(
+            f"{_fmt_clock(0)} / {_fmt_clock(dur)}"
+        )
+        self.silence_preview.set_play_position(0)
+
+    def _stop_silence_playback(self, clear_media: bool = False):
+        if not hasattr(self, "silence_player"):
+            return
+        try:
+            self.silence_player.stop()
+        except Exception:
+            pass
+        self._update_silence_play_button(QMediaPlayer.StoppedState)
+        if clear_media:
+            try:
+                self.silence_player.setMedia(QMediaContent())
+            except Exception:
+                pass
+            self._silence_play_source = ""
+            self._silence_play_duration = 0
+            if hasattr(self, "silence_play_slider"):
+                self._silence_play_syncing = True
+                try:
+                    self.silence_play_slider.setRange(0, 1000)
+                    self.silence_play_slider.setValue(0)
+                finally:
+                    self._silence_play_syncing = False
+                self.silence_play_time.setText(
+                    "00:00.000 / 00:00.000"
+                )
+                self.silence_play_btn.setEnabled(False)
+                self.silence_play_slider.setEnabled(False)
+            if hasattr(self, "silence_preview"):
+                self.silence_preview.set_play_position(None)
+
+    def _update_silence_play_button(self, state):
+        if not hasattr(self, "silence_play_btn"):
+            return
+        playing = state == QMediaPlayer.PlayingState
+        self.silence_play_btn.setText(
+            self.tr("暂停") if playing else self.tr("播放")
+        )
+        try:
+            self.silence_play_btn.setIcon(
+                FIF.PAUSE if playing else FIF.PLAY
+            )
+        except Exception:
+            pass
+
+    def _toggle_silence_play(self):
+        if not hasattr(self, "silence_player") or not self._silence_play_source:
+            return
+        state = self.silence_player.state()
+        if state == QMediaPlayer.PlayingState:
+            self.silence_player.pause()
+            return
+        if (
+            state == QMediaPlayer.StoppedState
+            and self.silence_play_slider.value()
+            >= self.silence_play_slider.maximum() - 20
+        ):
+            self.silence_player.setPosition(0)
+        self.silence_player.play()
+
+    def _on_silence_play_state(self, state):
+        self._update_silence_play_button(state)
+
+    def _on_silence_play_position(self, position):
+        if not hasattr(self, "silence_play_slider"):
+            return
+        if self._silence_play_syncing:
+            return
+        position = max(0, int(position))
+        self._silence_play_syncing = True
+        try:
+            self.silence_play_slider.setValue(
+                min(position, self.silence_play_slider.maximum())
+            )
+        finally:
+            self._silence_play_syncing = False
+        dur = max(
+            1,
+            self._silence_play_duration
+            or int(self.silence_player.duration() or 0),
+        )
+        self.silence_play_time.setText(
+            f"{_fmt_clock(position)} / {_fmt_clock(dur)}"
+        )
+        self.silence_preview.set_play_position(position)
+
+    def _on_silence_play_duration(self, duration):
+        if not hasattr(self, "silence_play_slider"):
+            return
+        if not duration or duration <= 0:
+            return
+        duration = int(duration)
+        self._silence_play_duration = duration
+        current = self.silence_play_slider.value()
+        self._silence_play_syncing = True
+        try:
+            self.silence_play_slider.setRange(0, duration)
+            self.silence_play_slider.setValue(min(current, duration))
+        finally:
+            self._silence_play_syncing = False
+        self.silence_play_time.setText(
+            f"{_fmt_clock(self.silence_play_slider.value())} / "
+            f"{_fmt_clock(duration)}"
+        )
+
+    def _on_silence_play_slider_changed(self, value):
+        if self._silence_play_syncing:
+            return
+        if hasattr(self, "silence_player"):
+            self.silence_player.setPosition(int(value))
+        self.silence_preview.set_play_position(int(value))
+        dur = max(1, self._silence_play_duration or 0)
+        self.silence_play_time.setText(
+            f"{_fmt_clock(int(value))} / {_fmt_clock(dur)}"
+        )
+
+    def _on_silence_media_status(self, status):
+        if status == QMediaPlayer.EndOfMedia:
+            self._update_silence_play_button(QMediaPlayer.StoppedState)
+            self.silence_preview.set_play_position(
+                self._silence_play_duration
+            )
+        elif status == QMediaPlayer.InvalidMedia:
+            self._on_silence_play_error()
+
+    def _on_silence_play_error(self, *args):
+        if getattr(self, "_silence_play_error_shown", False):
+            return
+        self._silence_play_error_shown = True
+        detail = ""
+        try:
+            detail = self.silence_player.errorString()
+        except Exception:
+            pass
+        self._warn(
+            self.tr("音频播放失败：{0}").format(
+                detail or self.tr("当前音频格式无法预览播放")
+            )
+        )
 
     def _sync_silence_zoom_ui(self):
         if not hasattr(self, "silence_zoom_slider"):
@@ -2502,12 +2965,14 @@ class TranscodeInterface(QWidget):
         self._schedule_silence_refresh(True)
 
     def _on_silence_files_changed(self):
+        self._leave_silence_result_view()
         self._silence_need_full = True
         self._silence_pending_full = False
         self._cancel_silence_analysis()
         self._schedule_silence_refresh(True, immediate=True)
 
     def _on_silence_selection_changed(self, src: str):
+        self._leave_silence_result_view()
         self._silence_need_full = True
         self._silence_pending_full = False
         self._cancel_silence_analysis()
@@ -2547,12 +3012,14 @@ class TranscodeInterface(QWidget):
         self._silence_need_full = False
         if not src:
             self._cancel_silence_analysis()
+            self._leave_silence_result_view()
+            self._stop_silence_playback(clear_media=True)
             self._silence_analysis = None
             self._silence_streams = []
             self._silence_gaps = []
             self._silence_info = None
             self.silence_preview.set_message(
-                self.tr("添加视频后自动显示音频波形与静音切点")
+                self.tr("添加音频后自动显示音频波形与静音切点")
             )
             self.silence_stats.setText("")
             self._update_silence_buttons()
@@ -2615,6 +3082,8 @@ class TranscodeInterface(QWidget):
             params["audio_track"],
             params["channel"],
         )
+        self._leave_silence_result_view()
+        self._stop_silence_playback(clear_media=True)
         self.silence_preview.set_message(self.tr("正在分析音频…"))
         self.silence_stats.setText(self.tr("正在分析音频…"))
         self._update_silence_buttons()
@@ -2711,6 +3180,7 @@ class TranscodeInterface(QWidget):
             self._silence_updating = False
 
     def _apply_silence_gaps(self, analysis):
+        self._leave_silence_result_view()
         params = self._silence_params()
         gaps = detect_silence_gaps(
             analysis,
@@ -2723,6 +3193,10 @@ class TranscodeInterface(QWidget):
         self.silence_preview.set_data(
             analysis, gaps, params["noise_percent"]
         )
+        if self._silence_result is None:
+            self._ensure_silence_media(
+                analysis.path, analysis.duration_ms
+            )
         if gaps:
             cut_ms = sum(e - s for s, e in gaps)
             keeps = keep_segments(analysis.duration_ms, gaps)
@@ -2745,12 +3219,24 @@ class TranscodeInterface(QWidget):
         ready = bool(self._silence_gaps) and bool(self.silence_files.files) and not busy
         self.silence_cut_btn.setEnabled(ready)
         self.silence_export_btn.setEnabled(ready)
+        if hasattr(self, "silence_back_btn"):
+            self.silence_back_btn.setVisible(
+                bool(self._silence_result) and not busy
+            )
+        if hasattr(self, "silence_play_btn"):
+            has_media = (
+                bool(self._silence_play_source)
+                and Path(self._silence_play_source).is_file()
+                and not busy
+            )
+            self.silence_play_btn.setEnabled(has_media)
+            self.silence_play_slider.setEnabled(has_media)
 
     def _start_silence(self, action: str):
         if self.worker is not None and self.worker.isRunning():
             return
         if not self.silence_files.files:
-            self._warn(self.tr("请先添加视频文件"))
+            self._warn(self.tr("请先添加音频文件"))
             return
         if not self._silence_gaps:
             self._warn(self.tr("当前文件没有检测到静音，请先调整阈值或最短静音"))
@@ -3698,7 +4184,7 @@ class TranscodeInterface(QWidget):
         if mode == "silence":
             files = list(self.silence_files.files)
             if not files:
-                self._warn(self.tr("请先添加视频文件"))
+                self._warn(self.tr("请先添加音频文件"))
                 return []
             params = self._silence_params()
             action = self._silence_action or "cut"
@@ -3712,7 +4198,8 @@ class TranscodeInterface(QWidget):
             return [{
                 "kind": "silence_cut", "src": f,
                 **params,
-                "remap_subtitle": bool(self.silence_remap.isChecked()),
+                "analysis": self._silence_analysis,
+                "subtitle_file": self._silence_subtitle_path,
                 "out_stem": self.silence_files.output_stem(f),
             } for f in files]
 
@@ -3761,9 +4248,12 @@ class TranscodeInterface(QWidget):
             self.silence_cut_btn.setEnabled(False)
             self.silence_export_btn.setEnabled(False)
 
+        if self._current_mode() == "silence" and hasattr(self, "silence_page"):
+            self.silence_page.setEnabled(False)
         self.worker = _RunThread(jobs, self.out_edit.text().strip())
         self.worker.progress.connect(self._on_progress)
         self.worker.file_done.connect(self._on_file_done)
+        self.worker.silence_cut_done.connect(self._on_silence_cut_done)
         self.worker.done.connect(self._on_done)
         self.worker.start()
 
@@ -3842,6 +4332,8 @@ class TranscodeInterface(QWidget):
                 parent=self,
             )
         self.worker = None
+        if hasattr(self, "silence_page"):
+            self.silence_page.setEnabled(True)
         self._update_silence_buttons()
 
     # ------------------------------------------------------------ 其他
@@ -4012,3 +4504,7 @@ class TranscodeInterface(QWidget):
                 self._silence_thread.wait(800)
             except Exception:
                 pass
+        try:
+            self._stop_silence_playback(clear_media=True)
+        except Exception:
+            pass
