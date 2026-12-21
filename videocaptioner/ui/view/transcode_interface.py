@@ -1,5 +1,6 @@
 """转码界面：视频 / 音频 / 图片互转，以及多音轨提取。"""
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -475,38 +476,52 @@ class SilencePreviewWidget(QWidget):
         painter = QPainter(self)
         w, h = self.width(), self.height()
         dark = isDarkTheme()
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        bg = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 10)
-        border = QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 22)
-        painter.setPen(QPen(border, 1))
-        painter.setBrush(bg)
-        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 8, 8)
-
-        plot = self._plot_rect()
+        painter.fillRect(
+            self.rect(), QColor("#1E1E1E" if dark else "#F3F3F3")
+        )
         analysis = self._analysis
         if analysis is None or not analysis.rms or not analysis.duration_ms:
-            painter.setPen(
-                QColor(255, 255, 255, 115) if dark else QColor(0, 0, 0, 115)
-            )
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(QColor("#999999" if dark else "#777777"))
             painter.drawText(
                 QRectF(0, 0, w, h), Qt.AlignCenter, self._message or ""
             )
             painter.end()
             return
 
+        plot = QRectF(0.0, 0.0, float(w), max(1.0, h - 20.0))
+        wave_top = 8.0
+        wave_h = max(30.0, plot.height() - wave_top - 2.0)
+        wave_cy = wave_top + wave_h / 2.0
         rms = analysis.rms
-        n = len(rms)
         duration = max(1, int(analysis.duration_ms))
         vstart, vend = self.visible_range()
         span = max(1.0, vend - vstart)
         threshold = max(1e-6, self._noise_percent / 100.0)
-        peak = max(float(analysis.peak or 0.0), max(rms) if rms else 0.0)
-        scale = max(peak * 1.05, threshold * 2.5, 0.02)
-        mid = plot.top() + plot.height() / 2.0
-        half = plot.height() / 2.0 - 2.0
+
+        # 与检查字幕面板一致：10ms 峰值桶；旧缓存没有峰值时退回 RMS
+        peaks = list(getattr(analysis, "peaks", None) or [])
+        bucket_ms = max(
+            1, int(getattr(analysis, "peak_bucket_ms", 10) or 10)
+        )
+        if not peaks:
+            peaks = rms
+            bucket_ms = max(
+                1, int(getattr(analysis, "sampling_ms", 50) or 50)
+            )
 
         def x_of(ms: float) -> float:
             return plot.left() + (ms - vstart) / span * plot.width()
+
+        def peak_at(start_ms: float, end_ms: float) -> float:
+            if not peaks or end_ms <= 0:
+                return 0.0
+            if start_ms >= duration:
+                return 0.0
+            i0 = max(0, int(start_ms / bucket_ms))
+            i1 = max(i0 + 1, int(end_ms / bucket_ms))
+            chunk = peaks[i0:i1]
+            return max(chunk) if chunk else 0.0
 
         # 静音区间底色
         painter.save()
@@ -519,40 +534,50 @@ class SilencePreviewWidget(QWidget):
             if x1 > x0:
                 painter.fillRect(
                     QRectF(x0, plot.top(), x1 - x0, plot.height()),
-                    QColor(245, 166, 35, 48 if dark else 40),
+                    QColor(245, 166, 35, 46 if dark else 44),
                 )
-
-        # RMS 柱：每个像素列取该列时间范围内窗口的最大值
-        painter.setRenderHint(QPainter.Antialiasing, False)
-        cols = max(1, int(plot.width()))
-        painter.setPen(Qt.NoPen)
-        bar_color = themeColor()
-        bar_color.setAlpha(215 if dark else 235)
-        painter.setBrush(bar_color)
-        sampling_ms = max(
-            1, int(getattr(analysis, "sampling_ms", 50) or 50)
-        )
-        ms_per_col = span / cols
-        for x in range(cols):
-            ms0 = vstart + x * ms_per_col
-            ms1 = ms0 + ms_per_col
-            i0 = int(ms0 / sampling_ms)
-            i1 = max(i0 + 1, int(ms1 / sampling_ms))
-            i0 = max(0, min(n - 1, i0))
-            i1 = max(i0 + 1, min(n, i1))
-            if i0 >= n:
-                break
-            value = max(rms[i0:i1])
-            bh = min(half, value / scale * half)
-            rect_h = max(0.8, bh * 2.0)
-            painter.drawRect(
-                QRectF(plot.left() + x, mid - rect_h / 2.0, 1.0, rect_h)
-            )
         painter.restore()
 
-        # 阈值线
+        # 峰值圆角波形条：与检查字幕面板同款
+        # （8px 间距、4px 圆头竖条、#28F08B，按绝对时间网格取样）
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#28F08B"))
+        step_px = 8
+        bar_w = 4.0
+        slots = max(1, int(round(plot.width() / step_px)))
+        raw_interval = span / float(slots)
+        bar_interval = max(1, int(round(raw_interval)))
+        width = max(1, int(round(plot.width())))
+        k = int(math.floor(vstart / float(bar_interval)))
+        while True:
+            t0 = k * bar_interval
+            if t0 >= vend:
+                break
+            k += 1
+            t1 = t0 + bar_interval
+            if t1 <= 0 or t0 >= duration:
+                continue
+            x = int(round((t0 - vstart) / span * plot.width()))
+            if x >= width:
+                break
+            if x + bar_w < 0:
+                continue
+            pv = peak_at(max(0, t0), t1)
+            half = max(1.5, float(pv * (wave_h - 6) / 2.0))
+            top = int(round(wave_cy - half))
+            bar_h = max(3, int(round(half * 2)))
+            painter.drawRoundedRect(
+                QRectF(plot.left() + x, top, bar_w, bar_h),
+                bar_w / 2,
+                bar_w / 2,
+            )
         painter.setRenderHint(QPainter.Antialiasing, True)
-        ty = mid - min(half, threshold / scale * half)
+
+        # 阈值线
+        ty = wave_cy - min(
+            (wave_h - 6) / 2.0, threshold * (wave_h - 6) / 2.0
+        )
         painter.setPen(
             QPen(
                 QColor("#FF5A5F") if dark else QColor("#D93025"),
@@ -601,7 +626,7 @@ class SilencePreviewWidget(QWidget):
                     painter.drawText(
                         QRectF(
                             vis_x0 + 3,
-                            plot.top() + 1,
+                            plot.top() + 2,
                             max(16.0, vis_w - 6),
                             14,
                         ),
@@ -611,8 +636,6 @@ class SilencePreviewWidget(QWidget):
             painter.restore()
 
         # 时间刻度
-        import math
-
         step = self._tick_step(span, plot.width())
         first_tick = int(math.ceil(vstart / step) * step)
         tick_count = 0
@@ -621,23 +644,19 @@ class SilencePreviewWidget(QWidget):
             tx = x_of(ms)
             if plot.left() - 1 <= tx <= plot.right() + 1:
                 painter.setPen(
-                    QColor(255, 255, 255, 34) if dark else QColor(0, 0, 0, 26)
+                    QColor(255, 255, 255, 40) if dark else QColor(0, 0, 0, 30)
                 )
                 painter.drawLine(
-                    QPointF(tx, plot.bottom() - 4),
+                    QPointF(tx, plot.bottom() - 5),
                     QPointF(tx, plot.bottom()),
                 )
-                painter.setPen(
-                    QColor(255, 255, 255, 145)
-                    if dark
-                    else QColor(0, 0, 0, 145)
-                )
+                painter.setPen(QColor("#999999" if dark else "#777777"))
                 text = _fmt_clock(int(round(ms)))
                 if tx <= plot.left() + 2:
-                    rect = QRectF(tx, plot.bottom() + 2, 72, 14)
+                    rect = QRectF(tx + 4, plot.bottom() + 2, 72, 14)
                     align = Qt.AlignLeft
                 elif tx >= plot.right() - 2:
-                    rect = QRectF(tx - 72, plot.bottom() + 2, 72, 14)
+                    rect = QRectF(tx - 76, plot.bottom() + 2, 72, 14)
                     align = Qt.AlignRight
                 else:
                     rect = QRectF(tx - 40, plot.bottom() + 2, 80, 14)
@@ -645,7 +664,6 @@ class SilencePreviewWidget(QWidget):
                 painter.drawText(rect, align | Qt.AlignVCenter, text)
             ms += step
             tick_count += 1
-
         painter.end()
 
 

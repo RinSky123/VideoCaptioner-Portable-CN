@@ -40,6 +40,8 @@ class SilenceAnalysis:
     channel_index: int = 0
     rms: List[float] = field(default_factory=list)
     peak: float = 0.0
+    peaks: List[float] = field(default_factory=list)
+    peak_bucket_ms: int = 10
 
     @property
     def window_count(self) -> int:
@@ -87,6 +89,28 @@ def _rms_bytes(chunk: bytes) -> float:
     return math.sqrt(sum(x * x for x in samples) / len(samples)) / 32768.0
 
 
+def _peak_bytes(chunk: bytes) -> float:
+    """计算一小段 16bit 小端 PCM 的峰值（0~1）。"""
+    if not chunk:
+        return 0.0
+    try:
+        import audioop  # type: ignore
+
+        return min(1.0, audioop.max(chunk, 2) / 32768.0)
+    except Exception:
+        pass
+    import array
+    import sys
+
+    samples = array.array("h")
+    samples.frombytes(chunk)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    return min(1.0, max(abs(x) for x in samples) / 32768.0)
+
+
 def analyze_audio_rms(
     media_path: str,
     sampling_ms: int = 50,
@@ -110,6 +134,10 @@ def analyze_audio_rms(
     rate = ANALYSIS_SAMPLE_RATE
     window_samples = max(1, int(round(rate * sampling_ms / 1000)))
     window_bytes = window_samples * 2
+    peak_bucket_ms = 10
+    peak_bucket_bytes = max(
+        2, int(round(rate * peak_bucket_ms / 1000)) * 2
+    )
 
     cmd = [
         _ffmpeg(), "-hide_banner", "-v", "error", "-nostdin",
@@ -134,8 +162,10 @@ def analyze_audio_rms(
 
     total_bytes = int(max(0, duration_ms) / 1000 * rate * 2)
     rms_values: List[float] = []
+    peak_values: List[float] = []
     peak = 0.0
     buffer = bytearray()
+    peak_buffer = bytearray()
     processed = 0
     last_pct = -1
     started = time.monotonic()
@@ -149,6 +179,22 @@ def analyze_audio_rms(
             if not chunk:
                 break
             buffer.extend(chunk)
+            peak_buffer.extend(chunk)
+            peak_offset = 0
+            peak_len = len(peak_buffer)
+            while peak_len - peak_offset >= peak_bucket_bytes:
+                peak_window = bytes(
+                    peak_buffer[
+                        peak_offset:peak_offset + peak_bucket_bytes
+                    ]
+                )
+                pv = _peak_bytes(peak_window)
+                peak_values.append(pv)
+                if pv > peak:
+                    peak = pv
+                peak_offset += peak_bucket_bytes
+            if peak_offset:
+                del peak_buffer[:peak_offset]
             offset = 0
             buffer_len = len(buffer)
             while buffer_len - offset >= window_bytes:
@@ -171,6 +217,10 @@ def analyze_audio_rms(
             value = _rms_bytes(bytes(buffer))
             rms_values.append(value)
             peak = max(peak, value)
+        if peak_buffer:
+            pv = _peak_bytes(bytes(peak_buffer))
+            peak_values.append(pv)
+            peak = max(peak, pv)
         returncode = proc.wait()
         if returncode != 0:
             err_file.seek(0)
@@ -205,6 +255,8 @@ def analyze_audio_rms(
         channel_index=channel_index,
         rms=rms_values,
         peak=peak,
+        peaks=peak_values,
+        peak_bucket_ms=peak_bucket_ms,
     )
 
 
