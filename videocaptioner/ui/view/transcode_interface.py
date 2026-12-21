@@ -238,7 +238,9 @@ class _SilenceAnalyzeThread(QThread):
 
 
 class SilencePreviewWidget(QWidget):
-    """音频 RMS 柱状图 + 阈值线 + 静音区间标记。"""
+    """音频 RMS 柱状图 + 阈值线 + 静音区间标记，支持滚轮缩放与拖动平移。"""
+
+    viewChanged = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -246,21 +248,228 @@ class SilencePreviewWidget(QWidget):
         self._gaps = []
         self._noise_percent = 1.0
         self._message = "添加视频后自动显示音频波形与静音切点"
-        self.setMinimumHeight(108)
-        self.setMaximumHeight(150)
+        self._zoom = 1.0
+        self._view_start_ms = 0.0
+        self._dragging = False
+        self._drag_x = 0.0
+        self._drag_start_ms = 0.0
+        self.setMinimumHeight(160)
+        self.setMaximumHeight(200)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMouseTracking(True)
+
+    def sizeHint(self):
+        from PyQt5.QtCore import QSize
+
+        return QSize(640, 180)
+
+    # ---- 视图状态 ----
+    def _duration(self) -> float:
+        if self._analysis is None:
+            return 0.0
+        return float(max(1, int(self._analysis.duration_ms)))
+
+    def _min_span_ms(self) -> float:
+        return 500.0
+
+    def _max_zoom(self) -> float:
+        duration = self._duration()
+        if duration <= 0:
+            return 1.0
+        return max(1.0, min(2048.0, duration / self._min_span_ms()))
+
+    def zoom_factor(self) -> float:
+        return float(self._zoom)
+
+    def visible_range(self):
+        duration = self._duration()
+        if duration <= 0:
+            return 0.0, 0.0
+        span = duration / max(1.0, self._zoom)
+        start = max(0.0, min(duration - span, self._view_start_ms))
+        return start, start + span
+
+    def zoom_level(self) -> int:
+        max_zoom = self._max_zoom()
+        if max_zoom <= 1.0:
+            return 0
+        import math
+
+        ratio = max(
+            0.0,
+            min(1.0, math.log(max(1.0, self._zoom)) / math.log(max_zoom)),
+        )
+        return int(round(ratio * 1000))
+
+    def set_zoom_level(self, level: int):
+        max_zoom = self._max_zoom()
+        if max_zoom <= 1.0:
+            return
+        level = max(0, min(1000, int(level)))
+        start, end = self.visible_range()
+        anchor = (start + end) / 2.0
+        zoom = max_zoom ** (level / 1000.0)
+        self.set_zoom(zoom, anchor_ms=anchor)
+
+    def _set_view(self, start_ms: float, span_ms: float, notify: bool = True):
+        duration = self._duration()
+        if duration <= 0:
+            return
+        min_span = min(duration, self._min_span_ms())
+        span = max(min_span, min(duration, float(span_ms)))
+        start = max(0.0, min(duration - span, float(start_ms)))
+        self._zoom = duration / span
+        self._view_start_ms = start
+        if notify:
+            self.viewChanged.emit()
+        self.update()
+
+    def set_zoom(self, zoom: float, anchor_ms=None):
+        duration = self._duration()
+        if duration <= 0:
+            return
+        zoom = max(1.0, min(self._max_zoom(), float(zoom)))
+        new_span = duration / zoom
+        start, end = self.visible_range()
+        span = max(1.0, end - start)
+        if anchor_ms is None:
+            anchor_ms = (start + end) / 2.0
+        anchor_ms = max(start, min(end, float(anchor_ms)))
+        ratio = (anchor_ms - start) / span
+        self._set_view(anchor_ms - ratio * new_span, new_span)
+
+    def zoom_by(self, factor: float, anchor_x=None):
+        if self._analysis is None:
+            return
+        start, end = self.visible_range()
+        if anchor_x is None:
+            anchor_ms = (start + end) / 2.0
+        else:
+            plot = self._plot_rect()
+            frac = (float(anchor_x) - plot.left()) / max(1.0, plot.width())
+            frac = max(0.0, min(1.0, frac))
+            anchor_ms = start + frac * (end - start)
+        self.set_zoom(self._zoom * factor, anchor_ms=anchor_ms)
+
+    def zoom_in(self):
+        self.zoom_by(1.6)
+
+    def zoom_out(self):
+        self.zoom_by(1.0 / 1.6)
+
+    def reset_view(self):
+        duration = self._duration()
+        if duration <= 0:
+            return
+        self._zoom = 1.0
+        self._view_start_ms = 0.0
+        self.viewChanged.emit()
+        self.update()
 
     def set_message(self, message: str):
+        changed = self._analysis is not None
         self._analysis = None
         self._gaps = []
         self._message = message or ""
+        self._zoom = 1.0
+        self._view_start_ms = 0.0
+        self._dragging = False
+        if changed:
+            self.viewChanged.emit()
         self.update()
 
     def set_data(self, analysis, gaps, noise_percent: float):
+        previous = self._analysis
+        same_media = (
+            previous is not None
+            and analysis is not None
+            and previous.path == analysis.path
+            and previous.duration_ms == analysis.duration_ms
+        )
         self._analysis = analysis
         self._gaps = list(gaps or [])
         self._noise_percent = float(noise_percent)
+        if not same_media:
+            self._zoom = 1.0
+            self._view_start_ms = 0.0
+            self._dragging = False
+        else:
+            duration = self._duration()
+            span = duration / max(1.0, self._zoom)
+            self._view_start_ms = max(
+                0.0, min(duration - span, self._view_start_ms)
+            )
+        self.viewChanged.emit()
         self.update()
+
+    # ---- 鼠标交互 ----
+    def _plot_rect(self) -> QRectF:
+        w, h = self.width(), self.height()
+        return QRectF(10.0, 10.0, max(1.0, w - 20.0), max(1.0, h - 30.0))
+
+    def mousePressEvent(self, event):
+        if self._analysis is not None and event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._drag_x = float(event.x())
+            self._drag_start_ms = self.visible_range()[0]
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and self._analysis is not None:
+            plot = self._plot_rect()
+            dx = float(event.x()) - self._drag_x
+            start, end = self.visible_range()
+            span = max(1.0, end - start)
+            new_start = (
+                self._drag_start_ms - dx / max(1.0, plot.width()) * span
+            )
+            self._set_view(new_start, span)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.LeftButton:
+            self._dragging = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self._analysis is not None and event.button() == Qt.LeftButton:
+            self.reset_view()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event):
+        if self._analysis is None:
+            super().wheelEvent(event)
+            return
+        delta = event.angleDelta().y()
+        if not delta:
+            event.ignore()
+            return
+        factor = 1.25 ** (delta / 120.0)
+        self.zoom_by(factor, anchor_x=event.x())
+        event.accept()
+
+    # ---- 绘制 ----
+    @staticmethod
+    def _tick_step(span_ms: float, width: float) -> float:
+        target = max(1.0, span_ms / max(3.0, width / 105.0))
+        steps = (
+            50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000,
+            60000, 120000, 300000, 600000, 1800000, 3600000,
+        )
+        for step in steps:
+            if step >= target:
+                return float(step)
+        return steps[-1]
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -273,7 +482,7 @@ class SilencePreviewWidget(QWidget):
         painter.setBrush(bg)
         painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 8, 8)
 
-        plot = QRectF(10.0, 10.0, max(1.0, w - 20.0), max(1.0, h - 30.0))
+        plot = self._plot_rect()
         analysis = self._analysis
         if analysis is None or not analysis.rms or not analysis.duration_ms:
             painter.setPen(
@@ -288,40 +497,58 @@ class SilencePreviewWidget(QWidget):
         rms = analysis.rms
         n = len(rms)
         duration = max(1, int(analysis.duration_ms))
+        vstart, vend = self.visible_range()
+        span = max(1.0, vend - vstart)
         threshold = max(1e-6, self._noise_percent / 100.0)
         peak = max(float(analysis.peak or 0.0), max(rms) if rms else 0.0)
         scale = max(peak * 1.05, threshold * 2.5, 0.02)
         mid = plot.top() + plot.height() / 2.0
         half = plot.height() / 2.0 - 2.0
 
+        def x_of(ms: float) -> float:
+            return plot.left() + (ms - vstart) / span * plot.width()
+
         # 静音区间底色
+        painter.save()
+        painter.setClipRect(plot)
         for start, end in self._gaps:
-            x0 = plot.left() + max(0, min(duration, start)) / duration * plot.width()
-            x1 = plot.left() + max(0, min(duration, end)) / duration * plot.width()
+            if end <= vstart or start >= vend:
+                continue
+            x0 = max(plot.left(), x_of(max(0, start)))
+            x1 = min(plot.right(), x_of(min(duration, end)))
             if x1 > x0:
                 painter.fillRect(
                     QRectF(x0, plot.top(), x1 - x0, plot.height()),
-                    QColor(245, 166, 35, 42 if dark else 36),
+                    QColor(245, 166, 35, 48 if dark else 40),
                 )
 
-        # RMS 柱：每个像素列取该列内窗口的最大值
+        # RMS 柱：每个像素列取该列时间范围内窗口的最大值
         painter.setRenderHint(QPainter.Antialiasing, False)
         cols = max(1, int(plot.width()))
         painter.setPen(Qt.NoPen)
         bar_color = themeColor()
         bar_color.setAlpha(215 if dark else 235)
         painter.setBrush(bar_color)
+        sampling_ms = max(
+            1, int(getattr(analysis, "sampling_ms", 50) or 50)
+        )
+        ms_per_col = span / cols
         for x in range(cols):
-            i0 = int(x * n / cols)
-            i1 = max(i0 + 1, int((x + 1) * n / cols))
+            ms0 = vstart + x * ms_per_col
+            ms1 = ms0 + ms_per_col
+            i0 = int(ms0 / sampling_ms)
+            i1 = max(i0 + 1, int(ms1 / sampling_ms))
+            i0 = max(0, min(n - 1, i0))
+            i1 = max(i0 + 1, min(n, i1))
             if i0 >= n:
                 break
-            value = max(rms[i0:min(i1, n)])
+            value = max(rms[i0:i1])
             bh = min(half, value / scale * half)
             rect_h = max(0.8, bh * 2.0)
             painter.drawRect(
                 QRectF(plot.left() + x, mid - rect_h / 2.0, 1.0, rect_h)
             )
+        painter.restore()
 
         # 阈值线
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -347,48 +574,78 @@ class SilencePreviewWidget(QWidget):
         # 静音分界线与编号
         gap_color = QColor("#FFC53D") if dark else QColor("#B26A00")
         if self._gaps:
+            painter.save()
+            painter.setClipRect(plot)
             painter.setPen(QPen(gap_color, 1.2))
-            show_numbers = plot.width() / max(1, len(self._gaps)) >= 26
             for idx, (start, end) in enumerate(self._gaps, 1):
-                x0 = (
-                    plot.left()
-                    + max(0, min(duration, start)) / duration * plot.width()
-                )
-                x1 = (
-                    plot.left()
-                    + max(0, min(duration, end)) / duration * plot.width()
-                )
+                if end <= vstart or start >= vend:
+                    continue
+                x0 = x_of(max(0, min(duration, start)))
+                x1 = x_of(max(0, min(duration, end)))
                 painter.drawLine(
                     QPointF(x0, plot.top()), QPointF(x0, plot.bottom())
                 )
                 painter.drawLine(
                     QPointF(x1, plot.top()), QPointF(x1, plot.bottom())
                 )
-                if show_numbers:
+                vis_x0 = max(plot.left(), x0)
+                vis_x1 = min(plot.right(), x1)
+                vis_w = vis_x1 - vis_x0
+                if vis_w >= 18.0:
+                    label = str(idx)
+                    if vis_w >= 78.0:
+                        label = (
+                            f"{idx} 剪{max(0, end - start) / 1000.0:.1f}s"
+                        )
+                    painter.setPen(gap_color)
                     painter.drawText(
-                        QRectF(x0 + 2, plot.top() + 1, max(16.0, x1 - x0 - 2), 14),
+                        QRectF(
+                            vis_x0 + 3,
+                            plot.top() + 1,
+                            max(16.0, vis_w - 6),
+                            14,
+                        ),
                         Qt.AlignLeft | Qt.AlignVCenter,
-                        str(idx),
+                        label,
                     )
+            painter.restore()
 
         # 时间刻度
-        painter.setPen(
-            QColor(255, 255, 255, 125) if dark else QColor(0, 0, 0, 125)
-        )
-        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-            ms = int(duration * frac)
-            tx = plot.left() + frac * plot.width()
-            text = _fmt_clock(ms)
-            if frac == 0.0:
-                rect = QRectF(tx, plot.bottom() + 2, 60, 14)
-                align = Qt.AlignLeft
-            elif frac == 1.0:
-                rect = QRectF(tx - 60, plot.bottom() + 2, 60, 14)
-                align = Qt.AlignRight
-            else:
-                rect = QRectF(tx - 40, plot.bottom() + 2, 80, 14)
-                align = Qt.AlignHCenter
-            painter.drawText(rect, align | Qt.AlignVCenter, text)
+        import math
+
+        step = self._tick_step(span, plot.width())
+        first_tick = int(math.ceil(vstart / step) * step)
+        tick_count = 0
+        ms = first_tick
+        while ms <= vend + 0.5 and tick_count < 32:
+            tx = x_of(ms)
+            if plot.left() - 1 <= tx <= plot.right() + 1:
+                painter.setPen(
+                    QColor(255, 255, 255, 34) if dark else QColor(0, 0, 0, 26)
+                )
+                painter.drawLine(
+                    QPointF(tx, plot.bottom() - 4),
+                    QPointF(tx, plot.bottom()),
+                )
+                painter.setPen(
+                    QColor(255, 255, 255, 145)
+                    if dark
+                    else QColor(0, 0, 0, 145)
+                )
+                text = _fmt_clock(int(round(ms)))
+                if tx <= plot.left() + 2:
+                    rect = QRectF(tx, plot.bottom() + 2, 72, 14)
+                    align = Qt.AlignLeft
+                elif tx >= plot.right() - 2:
+                    rect = QRectF(tx - 72, plot.bottom() + 2, 72, 14)
+                    align = Qt.AlignRight
+                else:
+                    rect = QRectF(tx - 40, plot.bottom() + 2, 80, 14)
+                    align = Qt.AlignHCenter
+                painter.drawText(rect, align | Qt.AlignVCenter, text)
+            ms += step
+            tick_count += 1
+
         painter.end()
 
 
@@ -1632,8 +1889,59 @@ class TranscodeInterface(QWidget):
         row2.addStretch(1)
         layout.addLayout(row2)
 
+        # 波形预览缩放工具条
+        zoom_row = QHBoxLayout()
+        zoom_row.setSpacing(4)
+        zoom_row.addWidget(BodyLabel(self.tr("气口预览"), page))
+        self.silence_zoom_out = ToolButton(FIF.ZOOM_OUT, page)
+        self.silence_zoom_out.setToolTip(self.tr("缩小波形"))
+        self.silence_zoom_out.clicked.connect(
+            lambda: self.silence_preview.zoom_out()
+        )
+        zoom_row.addWidget(self.silence_zoom_out)
+        self.silence_zoom_slider = Slider(Qt.Horizontal, page)
+        self.silence_zoom_slider.setRange(0, 1000)
+        self.silence_zoom_slider.setValue(0)
+        self.silence_zoom_slider.setFixedWidth(150)
+        self.silence_zoom_slider.setToolTip(
+            self.tr("拖动缩放波形，查看每段静音的切点")
+        )
+        zoom_row.addWidget(self.silence_zoom_slider)
+        self.silence_zoom_in = ToolButton(FIF.ZOOM_IN, page)
+        self.silence_zoom_in.setToolTip(self.tr("放大波形"))
+        self.silence_zoom_in.clicked.connect(
+            lambda: self.silence_preview.zoom_in()
+        )
+        zoom_row.addWidget(self.silence_zoom_in)
+        self.silence_zoom_fit = PushButton(
+            self.tr("全览"), page, FIF.FIT_PAGE
+        )
+        self.silence_zoom_fit.setFixedWidth(82)
+        self.silence_zoom_fit.setToolTip(self.tr("恢复完整时间轴（双击波形也可复位）"))
+        self.silence_zoom_fit.clicked.connect(
+            lambda: self.silence_preview.reset_view()
+        )
+        zoom_row.addWidget(self.silence_zoom_fit)
+        self.silence_zoom_label = CaptionLabel("", page)
+        self.silence_zoom_label.setStyleSheet(
+            "color: rgba(128,128,128,0.95);"
+        )
+        zoom_row.addWidget(self.silence_zoom_label)
+        zoom_row.addStretch(1)
+        zoom_hint = CaptionLabel(
+            self.tr("滚轮缩放 · 拖动平移 · 双击复位"), page
+        )
+        zoom_hint.setStyleSheet("color: rgba(128,128,128,0.9);")
+        zoom_row.addWidget(zoom_hint)
+        layout.addLayout(zoom_row)
+
         self.silence_preview = SilencePreviewWidget(page)
+        self.silence_preview.viewChanged.connect(self._sync_silence_zoom_ui)
         layout.addWidget(self.silence_preview)
+        self._silence_zoom_syncing = False
+        self.silence_zoom_slider.valueChanged.connect(
+            self._on_silence_zoom_slider_changed
+        )
 
         row3 = QHBoxLayout()
         row3.setSpacing(8)
@@ -1722,6 +2030,47 @@ class TranscodeInterface(QWidget):
         hint.setStyleSheet("color: rgba(128,128,128,0.9);")
         layout.addWidget(hint)
         self.silence_page = page
+        self._sync_silence_zoom_ui()
+
+    def _on_silence_zoom_slider_changed(self, value: int):
+        if getattr(self, "_silence_zoom_syncing", False):
+            return
+        self.silence_preview.set_zoom_level(value)
+
+    def _sync_silence_zoom_ui(self):
+        if not hasattr(self, "silence_zoom_slider"):
+            return
+        preview = self.silence_preview
+        has_data = preview._analysis is not None
+        for widget in (
+            self.silence_zoom_out,
+            self.silence_zoom_in,
+            self.silence_zoom_slider,
+            self.silence_zoom_fit,
+        ):
+            widget.setEnabled(has_data)
+        self._silence_zoom_syncing = True
+        try:
+            self.silence_zoom_slider.setValue(preview.zoom_level())
+        finally:
+            self._silence_zoom_syncing = False
+        if not has_data:
+            self.silence_zoom_label.setText("")
+            return
+        start, end = preview.visible_range()
+        zoom = preview.zoom_factor()
+        if zoom <= 1.001:
+            self.silence_zoom_label.setText(
+                self.tr("全览 {0} – {1}").format(
+                    _fmt_clock(int(start)), _fmt_clock(int(end))
+                )
+            )
+        else:
+            self.silence_zoom_label.setText(
+                self.tr("{0:.1f}×  {1} – {2}").format(
+                    zoom, _fmt_clock(int(start)), _fmt_clock(int(end))
+                )
+            )
 
     def _silence_params(self) -> dict:
         return {
