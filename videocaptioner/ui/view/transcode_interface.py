@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,6 +107,17 @@ SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
 AV_EXTS = VIDEO_EXTS | AUDIO_EXTS
 
 BITRATES = ["128k", "192k", "256k", "320k"]
+
+
+def _fmt_short(ms: int) -> str:
+    """播放时间显示：保留到小数点后一位，如 00:12.6。"""
+    tenths = max(0, int(round(max(0, int(ms)) / 100.0)))
+    hours, rem = divmod(tenths, 36000)
+    minutes, rem = divmod(rem, 600)
+    seconds, dec = divmod(rem, 10)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{dec}"
+    return f"{minutes:02d}:{seconds:02d}.{dec}"
 
 
 def _format_size(num: int) -> str:
@@ -488,10 +500,21 @@ class SilencePreviewWidget(QWidget):
         self.viewChanged.emit()
         self.update()
 
-    def set_play_position(self, position_ms):
+    def set_play_position(self, position_ms, follow: bool = False):
         self._play_position_ms = (
             None if position_ms is None else max(0.0, float(position_ms))
         )
+        if (
+            follow
+            and self._analysis is not None
+            and self._play_position_ms is not None
+            and self._zoom > 1.001
+        ):
+            start, end = self.visible_range()
+            span = max(1.0, end - start)
+            p = min(float(self._analysis.duration_ms), self._play_position_ms)
+            if p < start or p > end:
+                self._set_view(p - span / 2.0, span)
         self.update()
 
     def set_data(self, analysis, gaps, noise_percent: float):
@@ -1442,6 +1465,8 @@ class TranscodeInterface(QWidget):
         self._silence_play_duration = 0
         self._silence_play_syncing = False
         self._silence_play_error_shown = False
+        self._silence_play_want_playing = False
+        self._silence_seek_guard_until = 0.0
         self._silence_timer = QTimer(self)
         self._silence_timer.setSingleShot(True)
         self._silence_timer.setInterval(180)
@@ -2222,32 +2247,6 @@ class TranscodeInterface(QWidget):
         )
         zoom_row.addWidget(self.silence_zoom_label)
         zoom_row.addStretch(1)
-        self.silence_play_btn = PushButton(
-            self.tr("播放"), page, FIF.PLAY
-        )
-        self.silence_play_btn.setFixedWidth(82)
-        self.silence_play_btn.setEnabled(False)
-        self.silence_play_btn.setToolTip(
-            self.tr("播放当前预览的音频，确认切分处是否正常")
-        )
-        self.silence_play_btn.clicked.connect(self._toggle_silence_play)
-        zoom_row.addWidget(self.silence_play_btn)
-        self.silence_play_slider = Slider(Qt.Horizontal, page)
-        self.silence_play_slider.setRange(0, 1000)
-        self.silence_play_slider.setMinimumWidth(110)
-        self.silence_play_slider.setMaximumWidth(180)
-        self.silence_play_slider.setEnabled(False)
-        self.silence_play_slider.valueChanged.connect(
-            self._on_silence_play_slider_changed
-        )
-        zoom_row.addWidget(self.silence_play_slider)
-        self.silence_play_time = CaptionLabel(
-            "00:00.000 / 00:00.000", page
-        )
-        self.silence_play_time.setStyleSheet(
-            "color: rgba(128,128,128,0.95);"
-        )
-        zoom_row.addWidget(self.silence_play_time)
         layout.addLayout(zoom_row)
 
         self.silence_preview = SilencePreviewWidget(page)
@@ -2293,6 +2292,42 @@ class TranscodeInterface(QWidget):
             self._on_silence_scroll_changed
         )
         layout.addWidget(self.silence_scroll)
+
+        # 播放控制放在波形组件下方，进度条从左到右铺满
+        play_row = QHBoxLayout()
+        play_row.setSpacing(8)
+        self.silence_play_btn = PushButton(
+            self.tr("播放"), page, FIF.PLAY
+        )
+        self.silence_play_btn.setFixedWidth(82)
+        self.silence_play_btn.setEnabled(False)
+        self.silence_play_btn.setToolTip(
+            self.tr("播放当前预览的音频，确认切分处是否正常")
+        )
+        self.silence_play_btn.clicked.connect(self._toggle_silence_play)
+        play_row.addWidget(self.silence_play_btn)
+        self.silence_play_slider = Slider(Qt.Horizontal, page)
+        self.silence_play_slider.setRange(0, 1000)
+        self.silence_play_slider.setEnabled(False)
+        self.silence_play_slider.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Fixed
+        )
+        self.silence_play_slider.valueChanged.connect(
+            self._on_silence_play_slider_changed
+        )
+        play_row.addWidget(self.silence_play_slider, 1)
+        self.silence_play_time = CaptionLabel(
+            "00:00.0 / 00:00.0", page
+        )
+        self.silence_play_time.setStyleSheet(
+            "color: rgba(128,128,128,0.95);"
+        )
+        self.silence_play_time.setAlignment(
+            Qt.AlignRight | Qt.AlignVCenter
+        )
+        self.silence_play_time.setFixedWidth(112)
+        play_row.addWidget(self.silence_play_time)
+        layout.addLayout(play_row)
 
         row3 = QHBoxLayout()
         row3.setSpacing(8)
@@ -2411,6 +2446,12 @@ class TranscodeInterface(QWidget):
             self._on_silence_media_status
         )
         self.silence_player.error.connect(self._on_silence_play_error)
+        self._silence_play_clock = QTimer(self)
+        self._silence_play_clock.setTimerType(Qt.PreciseTimer)
+        self._silence_play_clock.setInterval(16)
+        self._silence_play_clock.timeout.connect(
+            self._silence_play_clock_tick
+        )
         self._refresh_silence_preset_combo()
         self._sync_silence_zoom_ui()
 
@@ -2712,13 +2753,17 @@ class TranscodeInterface(QWidget):
         finally:
             self._silence_play_syncing = False
         self.silence_play_time.setText(
-            f"{_fmt_clock(0)} / {_fmt_clock(dur)}"
+            f"{_fmt_short(0)} / {_fmt_short(dur)}"
         )
         self.silence_preview.set_play_position(0)
 
     def _stop_silence_playback(self, clear_media: bool = False):
         if not hasattr(self, "silence_player"):
             return
+        self._silence_play_want_playing = False
+        clock = getattr(self, "_silence_play_clock", None)
+        if clock is not None:
+            clock.stop()
         try:
             self.silence_player.stop()
         except Exception:
@@ -2739,7 +2784,7 @@ class TranscodeInterface(QWidget):
                 finally:
                     self._silence_play_syncing = False
                 self.silence_play_time.setText(
-                    "00:00.000 / 00:00.000"
+                    "00:00.0 / 00:00.0"
                 )
                 self.silence_play_btn.setEnabled(False)
                 self.silence_play_slider.setEnabled(False)
@@ -2760,30 +2805,12 @@ class TranscodeInterface(QWidget):
         except Exception:
             pass
 
-    def _toggle_silence_play(self):
-        if not hasattr(self, "silence_player") or not self._silence_play_source:
-            return
-        state = self.silence_player.state()
-        if state == QMediaPlayer.PlayingState:
-            self.silence_player.pause()
-            return
-        if (
-            state == QMediaPlayer.StoppedState
-            and self.silence_play_slider.value()
-            >= self.silence_play_slider.maximum() - 20
-        ):
-            self.silence_player.setPosition(0)
-        self.silence_player.play()
-
-    def _on_silence_play_state(self, state):
-        self._update_silence_play_button(state)
-
-    def _on_silence_play_position(self, position):
+    def _apply_silence_play_position(
+        self, position, follow: bool = False
+    ):
         if not hasattr(self, "silence_play_slider"):
             return
-        if self._silence_play_syncing:
-            return
-        position = max(0, int(position))
+        position = max(0, int(position or 0))
         self._silence_play_syncing = True
         try:
             self.silence_play_slider.setValue(
@@ -2797,9 +2824,93 @@ class TranscodeInterface(QWidget):
             or int(self.silence_player.duration() or 0),
         )
         self.silence_play_time.setText(
-            f"{_fmt_clock(position)} / {_fmt_clock(dur)}"
+            f"{_fmt_short(position)} / {_fmt_short(dur)}"
         )
-        self.silence_preview.set_play_position(position)
+        self.silence_preview.set_play_position(position, follow=follow)
+
+    def _silence_play_clock_tick(self):
+        """按帧轮询播放器位置，让进度条和播放头实时平滑滚动。"""
+        if not hasattr(self, "silence_player"):
+            return
+        if self.silence_player.state() != QMediaPlayer.PlayingState:
+            if not self._silence_play_want_playing:
+                self._silence_play_clock.stop()
+            return
+        if time.monotonic() < self._silence_seek_guard_until:
+            return
+        self._apply_silence_play_position(
+            self.silence_player.position(), follow=True
+        )
+
+    def _toggle_silence_play(self):
+        if not hasattr(self, "silence_player") or not self._silence_play_source:
+            return
+        state = self.silence_player.state()
+        if state == QMediaPlayer.PlayingState or self._silence_play_want_playing:
+            self._silence_play_want_playing = False
+            self._silence_play_clock.stop()
+            if state == QMediaPlayer.PlayingState:
+                self.silence_player.pause()
+            else:
+                try:
+                    self.silence_player.pause()
+                except Exception:
+                    pass
+            self._update_silence_play_button(QMediaPlayer.PausedState)
+            return
+        if (
+            state == QMediaPlayer.StoppedState
+            and self.silence_play_slider.value()
+            >= self.silence_play_slider.maximum() - 20
+        ):
+            self.silence_play_slider.setValue(0)
+            self.silence_preview.set_play_position(0)
+        self._silence_play_want_playing = True
+        self.silence_player.play()
+        self._update_silence_play_button(QMediaPlayer.PlayingState)
+        self._silence_play_clock.start()
+
+    def _on_silence_play_state(self, state):
+        clock = getattr(self, "_silence_play_clock", None)
+        if state == QMediaPlayer.PlayingState:
+            self._silence_play_want_playing = True
+            if clock is not None and not clock.isActive():
+                clock.start()
+            self._update_silence_play_button(state)
+            return
+        if state == QMediaPlayer.PausedState:
+            if clock is not None:
+                clock.stop()
+            self._update_silence_play_button(state)
+            return
+        # StoppedState：媒体还在加载时用户已经点了播放，不要被瞬时状态覆盖
+        if (
+            self._silence_play_want_playing
+            and self.silence_player.mediaStatus()
+            in (
+                QMediaPlayer.LoadingMedia,
+                QMediaPlayer.LoadedMedia,
+                QMediaPlayer.BufferedMedia,
+            )
+        ):
+            self._update_silence_play_button(QMediaPlayer.PlayingState)
+            return
+        if clock is not None:
+            clock.stop()
+        self._silence_play_want_playing = False
+        self._update_silence_play_button(state)
+
+    def _on_silence_play_position(self, position):
+        if not hasattr(self, "silence_play_slider"):
+            return
+        if self._silence_play_syncing:
+            return
+        if time.monotonic() < self._silence_seek_guard_until:
+            return
+        self._apply_silence_play_position(
+            position,
+            follow=self.silence_player.state() == QMediaPlayer.PlayingState,
+        )
 
     def _on_silence_play_duration(self, duration):
         if not hasattr(self, "silence_play_slider"):
@@ -2816,31 +2927,55 @@ class TranscodeInterface(QWidget):
         finally:
             self._silence_play_syncing = False
         self.silence_play_time.setText(
-            f"{_fmt_clock(self.silence_play_slider.value())} / "
-            f"{_fmt_clock(duration)}"
+            f"{_fmt_short(self.silence_play_slider.value())} / "
+            f"{_fmt_short(duration)}"
         )
 
     def _on_silence_play_slider_changed(self, value):
         if self._silence_play_syncing:
             return
+        value = int(value)
+        self._silence_seek_guard_until = time.monotonic() + 0.15
         if hasattr(self, "silence_player"):
-            self.silence_player.setPosition(int(value))
-        self.silence_preview.set_play_position(int(value))
+            self.silence_player.setPosition(value)
         dur = max(1, self._silence_play_duration or 0)
         self.silence_play_time.setText(
-            f"{_fmt_clock(int(value))} / {_fmt_clock(dur)}"
+            f"{_fmt_short(value)} / {_fmt_short(dur)}"
         )
+        self.silence_preview.set_play_position(value)
 
     def _on_silence_media_status(self, status):
         if status == QMediaPlayer.EndOfMedia:
+            self._silence_play_want_playing = False
+            clock = getattr(self, "_silence_play_clock", None)
+            if clock is not None:
+                clock.stop()
             self._update_silence_play_button(QMediaPlayer.StoppedState)
-            self.silence_preview.set_play_position(
-                self._silence_play_duration
+            self._apply_silence_play_position(
+                self._silence_play_duration, follow=False
             )
+        elif status in (
+            QMediaPlayer.LoadedMedia,
+            QMediaPlayer.BufferedMedia,
+        ):
+            if (
+                self._silence_play_want_playing
+                and self.silence_player.state() != QMediaPlayer.PlayingState
+            ):
+                self.silence_player.play()
+                self._update_silence_play_button(QMediaPlayer.PlayingState)
+                clock = getattr(self, "_silence_play_clock", None)
+                if clock is not None:
+                    clock.start()
         elif status == QMediaPlayer.InvalidMedia:
             self._on_silence_play_error()
 
     def _on_silence_play_error(self, *args):
+        self._silence_play_want_playing = False
+        clock = getattr(self, "_silence_play_clock", None)
+        if clock is not None:
+            clock.stop()
+        self._update_silence_play_button(QMediaPlayer.StoppedState)
         if getattr(self, "_silence_play_error_shown", False):
             return
         self._silence_play_error_shown = True
