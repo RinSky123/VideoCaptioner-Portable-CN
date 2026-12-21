@@ -1645,7 +1645,7 @@ class TranscodeInterface(QWidget):
 
         self.silence_export_format = ComboBox(page)
         self.silence_export_format.addItem(
-            self.tr("切点包（JSON + TXT）"), userData="json"
+            self.tr("JSON + TXT 切点包"), userData="json"
         )
         self.silence_export_format.addItem(
             self.tr("FCP7 XML（PR/达芬奇）"), userData="xml"
@@ -1653,7 +1653,7 @@ class TranscodeInterface(QWidget):
         self.silence_export_format.addItem(
             self.tr("CMX3600 EDL"), userData="edl"
         )
-        self.silence_export_format.setFixedWidth(176)
+        self.silence_export_format.setFixedWidth(208)
         self.silence_export_format.setToolTip(
             self.tr("导出切点的文件格式，保存到下方输出目录")
         )
@@ -1948,8 +1948,19 @@ class TranscodeInterface(QWidget):
             self.silence_track.blockSignals(True)
             self.silence_track.clear()
             for stream in streams:
-                self.silence_track.addItem(
-                    stream.display_name(), userData=stream.ordinal
+                label = self.tr("音轨 {0}").format(stream.ordinal + 1)
+                lang = stream.language_label
+                if lang and lang != "未标注语言":
+                    label += f" · {lang}"
+                if stream.codec:
+                    label += f" · {stream.codec}"
+                if stream.channels:
+                    label += self.tr(" · {0} 声道").format(stream.channels)
+                self.silence_track.addItem(label, userData=stream.ordinal)
+                self.silence_track.setItemData(
+                    self.silence_track.count() - 1,
+                    stream.display_name(),
+                    Qt.ToolTipRole,  # type: ignore
                 )
             if not streams:
                 self.silence_track.addItem(self.tr("音轨 1"), userData=0)
