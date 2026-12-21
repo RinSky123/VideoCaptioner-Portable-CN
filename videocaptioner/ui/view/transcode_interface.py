@@ -1957,11 +1957,6 @@ class TranscodeInterface(QWidget):
                 if stream.channels:
                     label += self.tr(" · {0} 声道").format(stream.channels)
                 self.silence_track.addItem(label, userData=stream.ordinal)
-                self.silence_track.setItemData(
-                    self.silence_track.count() - 1,
-                    stream.display_name(),
-                    Qt.ToolTipRole,  # type: ignore
-                )
             if not streams:
                 self.silence_track.addItem(self.tr("音轨 1"), userData=0)
             idx = self.silence_track.findData(analysis.audio_track_index)
