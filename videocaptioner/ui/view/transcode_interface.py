@@ -36,6 +36,7 @@ from qfluentwidgets import (
     TableWidget,
     ToolButton,
     isDarkTheme,
+    themeColor,
 )
 from qfluentwidgets import FluentIcon as FIF
 
@@ -307,7 +308,9 @@ class SilencePreviewWidget(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, False)
         cols = max(1, int(plot.width()))
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#4CC764") if dark else QColor("#2DA44E"))
+        bar_color = themeColor()
+        bar_color.setAlpha(215 if dark else 235)
+        painter.setBrush(bar_color)
         for x in range(cols):
             i0 = int(x * n / cols)
             i1 = max(i0 + 1, int((x + 1) * n / cols))
