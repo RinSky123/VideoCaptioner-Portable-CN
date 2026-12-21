@@ -9,15 +9,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QKeySequence, QPainter, QPen, QPolygonF
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QScrollBar,
-    QShortcut,
     QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
@@ -1692,20 +1692,34 @@ class TranscodeInterface(QWidget):
         layout.addLayout(action_row)
 
         # 空格只负责播放/暂停，不触发任何已聚焦按钮或控件
-        self._space_shortcut = QShortcut(
-            QKeySequence(Qt.Key_Space), self
-        )
-        self._space_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._space_shortcut.activated.connect(self._on_silence_space)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     def _on_silence_space(self):
         if not getattr(self, "_silence_play_source", ""):
             return
         self._toggle_silence_play()
 
+    def eventFilter(self, obj, event):
+        if (
+            self.silence_only
+            and event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Space
+            and (event.modifiers() & ~Qt.KeypadModifier) == Qt.NoModifier
+            and isinstance(obj, QWidget)
+            and (obj is self or self.isAncestorOf(obj))
+        ):
+            if not event.isAutoRepeat():
+                self._on_silence_space()
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
+
     def keyPressEvent(self, event):
         if self.silence_only and event.key() == Qt.Key_Space:
-            self._on_silence_space()
+            if not event.isAutoRepeat():
+                self._on_silence_space()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -2476,28 +2490,12 @@ class TranscodeInterface(QWidget):
         self.silence_back_btn.setToolTip(
             self.tr("回到原音频波形，调整参数后可重新切分")
         )
-        self.silence_back_btn.setFixedWidth(112)
+        self.silence_back_btn.setMinimumWidth(138)
         self.silence_back_btn.setVisible(False)
         self.silence_back_btn.clicked.connect(
             self._on_silence_back_to_original
         )
         row3.addWidget(self.silence_back_btn)
-
-        self.silence_export_format = ComboBox(page)
-        self.silence_export_format.addItem(
-            self.tr("JSON + TXT 切点包"), userData="json"
-        )
-        self.silence_export_format.addItem(
-            self.tr("FCP7 XML（PR/达芬奇）"), userData="xml"
-        )
-        self.silence_export_format.addItem(
-            self.tr("CMX3600 EDL"), userData="edl"
-        )
-        self.silence_export_format.setFixedWidth(208)
-        self.silence_export_format.setToolTip(
-            self.tr("导出切点的文件格式，保存到下方输出目录")
-        )
-        row3.addWidget(self.silence_export_format)
 
         self.silence_export_result_btn = PushButton(
             self.tr("导出音频"), page, FIF.SAVE
@@ -2512,17 +2510,6 @@ class TranscodeInterface(QWidget):
         )
         row3.addWidget(self.silence_export_result_btn)
 
-        self.silence_export_btn = PushButton(
-            self.tr("导出切点"), page, FIF.SAVE
-        )
-        self.silence_export_btn.setToolTip(
-            self.tr("只导出静音区间和保留段的切点文件，不重新编码音频")
-        )
-        self.silence_export_btn.clicked.connect(
-            lambda: self._start_silence("export")
-        )
-        row3.addWidget(self.silence_export_btn)
-
         self.silence_cut_btn = PrimaryPushButton(
             self.tr("开始切分"), page, FIF.CUT
         )
@@ -2535,7 +2522,6 @@ class TranscodeInterface(QWidget):
         row3.addWidget(self.silence_cut_btn)
         layout.addLayout(row3)
         self.silence_cut_btn.setEnabled(False)
-        self.silence_export_btn.setEnabled(False)
 
         # 参数信号
         self.silence_noise.valueChanged.connect(
@@ -2616,9 +2602,6 @@ class TranscodeInterface(QWidget):
             "offset_in_ms": int(self.silence_offset_in.value()),
             "offset_out_ms": int(self.silence_offset_out.value()),
             "lock_offset": bool(self.silence_lock.isChecked()),
-            "export_format": str(
-                self.silence_export_format.currentData() or "json"
-            ),
         }
 
     def _refresh_silence_preset_combo(self, select_name: str = ""):
@@ -2724,7 +2707,6 @@ class TranscodeInterface(QWidget):
             self.silence_offset_in,
             self.silence_offset_out,
             self.silence_lock,
-            self.silence_export_format,
         )
         previous = [w.blockSignals(True) for w in widgets]
         self._silence_updating = True
@@ -2762,11 +2744,6 @@ class TranscodeInterface(QWidget):
                 )
             except (TypeError, ValueError):
                 self.silence_offset_out.setValue(0)
-            fmt = str(data.get("export_format", "json") or "json")
-            fmt_index = self.silence_export_format.findData(fmt)
-            self.silence_export_format.setCurrentIndex(
-                fmt_index if fmt_index >= 0 else 0
-            )
         finally:
             self._silence_updating = False
             for widget, blocked in zip(widgets, previous):
@@ -3514,7 +3491,6 @@ class TranscodeInterface(QWidget):
         busy = self.worker is not None and self.worker.isRunning()
         ready = bool(self._silence_gaps) and bool(self.silence_files.files) and not busy
         self.silence_cut_btn.setEnabled(ready)
-        self.silence_export_btn.setEnabled(ready)
         if hasattr(self, "silence_back_btn"):
             self.silence_back_btn.setVisible(
                 bool(self._silence_result) and not busy
@@ -4496,13 +4472,6 @@ class TranscodeInterface(QWidget):
                 return []
             params = self._silence_params()
             action = self._silence_action or "cut"
-            if action == "export":
-                fmt = self.silence_export_format.currentData() or "json"
-                return [{
-                    "kind": "silence_export", "src": f, "fmt": fmt,
-                    **params,
-                    "out_stem": self.silence_files.output_stem(f),
-                } for f in files]
             if action == "export_audio":
                 jobs = []
                 for f in files:
@@ -4573,7 +4542,6 @@ class TranscodeInterface(QWidget):
             widget.setEnabled(False)
         if hasattr(self, "silence_cut_btn"):
             self.silence_cut_btn.setEnabled(False)
-            self.silence_export_btn.setEnabled(False)
 
         if self._current_mode() == "silence" and hasattr(self, "silence_page"):
             self._silence_running_action = self._silence_action or "cut"
