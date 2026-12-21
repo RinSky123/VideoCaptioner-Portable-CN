@@ -3,6 +3,8 @@
 import json
 import math
 import os
+import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -998,10 +1000,49 @@ class _RunThread(QThread):
                 (p, errors if i == 0 else []) for i, p in enumerate(paths)
             ]
 
+        if kind == "silence_export_audio":
+            return self._run_silence_export_audio(job)
+
         if kind in ("silence_cut", "silence_export"):
             return self._run_silence_job(job)
 
         return []
+
+    def _run_silence_export_audio(self, job: dict):
+        """把预览切分音频复制到输出目录，并按需重映射所选字幕。"""
+        preview_path = Path(str(job.get("preview_path") or ""))
+        if not preview_path.is_file():
+            raise RuntimeError("切分预览文件不存在，请重新切分")
+        src = str(job.get("src") or "")
+        stem = job.get("out_stem") or (
+            Path(src).stem if src else preview_path.stem
+        )
+        if self.out_dir:
+            out_root = Path(self.out_dir)
+        elif src:
+            out_root = Path(src).parent
+        else:
+            out_root = preview_path.parent
+        out_root.mkdir(parents=True, exist_ok=True)
+        ext = preview_path.suffix.lower()
+        dst = unique_path(out_root / f"{stem}_去气口{ext}")
+        self.progress.emit(20, f"正在导出音频：{dst.name}")
+        shutil.copy2(preview_path, dst)
+        notes = []
+        saved = [(str(dst), notes)]
+        sub_src = str(job.get("subtitle_file") or "")
+        if sub_src:
+            if not Path(sub_src).is_file():
+                raise RuntimeError(f"字幕文件不存在：{sub_src}")
+            sub_ext = Path(sub_src).suffix.lower() or ".srt"
+            sub_dst = unique_path(out_root / f"{stem}_去气口{sub_ext}")
+            remap_subtitles_file(
+                sub_src, str(sub_dst), job.get("keeps") or []
+            )
+            notes.append("已同步字幕：" + sub_dst.name)
+            saved.append((str(sub_dst), []))
+        self.progress.emit(100, "完成")
+        return saved
 
     def _run_silence_job(self, job: dict):
         """去气口：分析静音后切分音频，或导出切点文件。"""
@@ -1091,7 +1132,11 @@ class _RunThread(QThread):
             return [(str(p), []) for p in saved]
 
         ext = cut_audio_output_ext(src)
-        dst = unique_path(out_root / f"{stem}_去气口{ext}")
+        preview_root = (
+            Path(tempfile.gettempdir()) / "VideoCaptioner_silence_preview"
+        )
+        preview_root.mkdir(parents=True, exist_ok=True)
+        dst = unique_path(preview_root / f"{stem}_去气口{ext}")
         cut_progress_start = 8 if reuse else 35
 
         def cut_progress(pct: int, _msg: str):
@@ -1109,17 +1154,6 @@ class _RunThread(QThread):
             progress=cut_progress,
             cancel_token=self.token,
         )
-        notes = []
-        sub_dst = None
-        sub_src = str(job.get("subtitle_file") or "")
-        if sub_src:
-            if not Path(sub_src).is_file():
-                raise RuntimeError(f"字幕文件不存在：{sub_src}")
-            sub_ext = Path(sub_src).suffix.lower() or ".srt"
-            sub_dst = unique_path(out_root / f"{stem}_去气口{sub_ext}")
-            remap_subtitles_file(sub_src, str(sub_dst), keeps)
-            notes.append("已同步字幕：" + sub_dst.name)
-
         splice_points = []
         acc = 0
         for k_start, k_end in keeps[:-1]:
@@ -1129,7 +1163,7 @@ class _RunThread(QThread):
         payload = {
             "src": src,
             "output_path": str(path),
-            "subtitle_path": str(sub_dst) if sub_dst else "",
+            "preview": True,
             "keeps": [(int(a), int(b)) for a, b in keeps],
             "gaps": [(int(a), int(b)) for a, b in gaps],
             "splice_points": splice_points,
@@ -1139,10 +1173,7 @@ class _RunThread(QThread):
         }
         self.silence_cut_done.emit(payload)
         self.progress.emit(100, "完成")
-        saved = [(str(path), notes)]
-        if sub_dst is not None:
-            saved.append((str(sub_dst), []))
-        return saved
+        return [(str(path), [])]
 
     def run(self):
         saved = []
@@ -1460,6 +1491,9 @@ class TranscodeInterface(QWidget):
         self._silence_presets = _load_silence_presets()
         self._silence_preset_updating = False
         self._silence_result = None
+        self._silence_results = {}
+        self._silence_preview_files = []
+        self._silence_running_action = ""
         self._silence_subtitle_path = ""
         self._silence_play_source = ""
         self._silence_play_duration = 0
@@ -2131,7 +2165,12 @@ class TranscodeInterface(QWidget):
         )
         row1.addWidget(self.silence_sampling)
         row1.addStretch(1)
-        row1.addWidget(BodyLabel(self.tr("字幕"), page))
+        sub_box = QVBoxLayout()
+        sub_box.setSpacing(2)
+        sub_head = QHBoxLayout()
+        sub_head.setSpacing(6)
+        sub_head.addStretch(1)
+        sub_head.addWidget(BodyLabel(self.tr("字幕"), page))
         self.silence_sub_btn = PushButton(
             self.tr("选择字幕"), page, FIF.ADD
         )
@@ -2141,20 +2180,28 @@ class TranscodeInterface(QWidget):
         self.silence_sub_btn.clicked.connect(
             self._choose_silence_subtitle
         )
-        row1.addWidget(self.silence_sub_btn)
+        sub_head.addWidget(self.silence_sub_btn)
+        sub_box.addLayout(sub_head)
+        sub_name_row = QHBoxLayout()
+        sub_name_row.setSpacing(4)
+        sub_name_row.addStretch(1)
         self.silence_sub_label = CaptionLabel(self.tr("未选择"), page)
-        self.silence_sub_label.setFixedWidth(120)
+        self.silence_sub_label.setAlignment(
+            Qt.AlignRight | Qt.AlignVCenter
+        )
         self.silence_sub_label.setStyleSheet(
             "color: rgba(128,128,128,0.9);"
         )
-        row1.addWidget(self.silence_sub_label)
+        sub_name_row.addWidget(self.silence_sub_label)
         self.silence_sub_clear = ToolButton(FIF.CANCEL, page)
         self.silence_sub_clear.setToolTip(self.tr("取消字幕"))
         self.silence_sub_clear.setVisible(False)
         self.silence_sub_clear.clicked.connect(
             self._clear_silence_subtitle
         )
-        row1.addWidget(self.silence_sub_clear)
+        sub_name_row.addWidget(self.silence_sub_clear)
+        sub_box.addLayout(sub_name_row)
+        row1.addLayout(sub_box)
         layout.addLayout(row1)
 
         # 参数第二行：前后偏移 / 音轨 / 声道
@@ -2369,6 +2416,19 @@ class TranscodeInterface(QWidget):
         )
         row3.addWidget(self.silence_export_format)
 
+        self.silence_export_result_btn = PushButton(
+            self.tr("导出音频"), page, FIF.SAVE
+        )
+        self.silence_export_result_btn.setToolTip(
+            self.tr("把当前切分结果音频（及所选字幕）导出到输出目录")
+        )
+        self.silence_export_result_btn.setVisible(False)
+        self.silence_export_result_btn.setEnabled(False)
+        self.silence_export_result_btn.clicked.connect(
+            lambda: self._start_silence("export_audio")
+        )
+        row3.addWidget(self.silence_export_result_btn)
+
         self.silence_export_btn = PushButton(
             self.tr("导出切点"), page, FIF.SAVE
         )
@@ -2422,7 +2482,7 @@ class TranscodeInterface(QWidget):
             self.tr(
                 "仅支持音频文件：添加音频（可选字幕一起切）→ 自动分析静音并预览切点 → "
                 "调整阈值/偏移后「开始切分」→ 在下方波形试听切分结果；"
-                "发现异常可点「返回原音频」调整参数重新切分。"
+                "确认无误后点「导出音频」保存到输出目录，发现异常可点「返回原音频」调整参数重新切分。"
                 "波形支持滚轮缩放、拖动平移、双击复位。"
             ),
             page,
@@ -2655,7 +2715,7 @@ class TranscodeInterface(QWidget):
         path = self._silence_subtitle_path
         if path and Path(path).is_file():
             name = Path(path).name
-            display = name if len(name) <= 16 else name[:13] + "…"
+            display = name if len(name) <= 22 else name[:19] + "…"
             self.silence_sub_label.setText(display)
             self.silence_sub_label.setToolTip(path)
             self.silence_sub_btn.setText(self.tr("更换字幕"))
@@ -2668,14 +2728,27 @@ class TranscodeInterface(QWidget):
             self.silence_sub_clear.setVisible(False)
 
     # ---- 切分结果与播放 ----
+    def _cleanup_silence_previews(self):
+        for path in list(getattr(self, "_silence_preview_files", [])):
+            try:
+                _safe_unlink(path)
+            except Exception:
+                pass
+        if hasattr(self, "_silence_preview_files"):
+            self._silence_preview_files.clear()
+
     def _leave_silence_result_view(self):
         if not hasattr(self, "silence_back_btn"):
             return
         if self._silence_result is None and not self.silence_preview.is_result_mode():
             return
         self._silence_result = None
+        self._silence_results = {}
         self._stop_silence_playback(clear_media=True)
+        self._cleanup_silence_previews()
         self.silence_back_btn.setVisible(False)
+        self.silence_export_result_btn.setVisible(False)
+        self.silence_export_result_btn.setEnabled(False)
         self.silence_cut_btn.setText(self.tr("开始切分"))
 
     def _on_silence_back_to_original(self):
@@ -2687,6 +2760,10 @@ class TranscodeInterface(QWidget):
         if not payload or not hasattr(self, "silence_preview"):
             return
         src = str(payload.get("src") or "")
+        self._silence_results[src] = payload
+        preview_path = str(payload.get("output_path") or "")
+        if preview_path and preview_path not in self._silence_preview_files:
+            self._silence_preview_files.append(preview_path)
         if src != self._current_silence_source():
             return
         self._silence_result = payload
@@ -2695,6 +2772,7 @@ class TranscodeInterface(QWidget):
             payload.get("splice_points", []),
         )
         self.silence_back_btn.setVisible(True)
+        self.silence_export_result_btn.setVisible(True)
         self.silence_cut_btn.setText(self.tr("重新切分"))
         result_duration = int(payload.get("result_duration_ms", 0))
         points = len(payload.get("splice_points", []) or [])
@@ -3358,6 +3436,10 @@ class TranscodeInterface(QWidget):
             self.silence_back_btn.setVisible(
                 bool(self._silence_result) and not busy
             )
+        if hasattr(self, "silence_export_result_btn"):
+            has_result = bool(self._silence_result) and not busy
+            self.silence_export_result_btn.setVisible(has_result)
+            self.silence_export_result_btn.setEnabled(has_result)
         if hasattr(self, "silence_play_btn"):
             has_media = (
                 bool(self._silence_play_source)
@@ -3373,7 +3455,13 @@ class TranscodeInterface(QWidget):
         if not self.silence_files.files:
             self._warn(self.tr("请先添加音频文件"))
             return
-        if not self._silence_gaps:
+        if action == "export_audio":
+            if not self._silence_result or not self._silence_results:
+                self._warn(
+                    self.tr("请先点击「开始切分」生成可试听的切分结果")
+                )
+                return
+        elif not self._silence_gaps:
             self._warn(self.tr("当前文件没有检测到静音，请先调整阈值或最短静音"))
             return
         self._silence_action = action
@@ -4330,11 +4418,29 @@ class TranscodeInterface(QWidget):
                     **params,
                     "out_stem": self.silence_files.output_stem(f),
                 } for f in files]
+            if action == "export_audio":
+                jobs = []
+                for f in files:
+                    result = self._silence_results.get(f)
+                    if not result:
+                        continue
+                    jobs.append({
+                        "kind": "silence_export_audio",
+                        "src": f,
+                        "preview_path": result.get("output_path", ""),
+                        "keeps": result.get("keeps", []),
+                        "subtitle_file": self._silence_subtitle_path,
+                        "out_stem": self.silence_files.output_stem(f),
+                    })
+                if not jobs:
+                    self._warn(
+                        self.tr("请先点击「开始切分」生成可试听的切分结果")
+                    )
+                return jobs
             return [{
                 "kind": "silence_cut", "src": f,
                 **params,
                 "analysis": self._silence_analysis,
-                "subtitle_file": self._silence_subtitle_path,
                 "out_stem": self.silence_files.output_stem(f),
             } for f in files]
 
@@ -4384,6 +4490,7 @@ class TranscodeInterface(QWidget):
             self.silence_export_btn.setEnabled(False)
 
         if self._current_mode() == "silence" and hasattr(self, "silence_page"):
+            self._silence_running_action = self._silence_action or "cut"
             self.silence_page.setEnabled(False)
         self.worker = _RunThread(jobs, self.out_edit.text().strip())
         self.worker.progress.connect(self._on_progress)
@@ -4413,37 +4520,59 @@ class TranscodeInterface(QWidget):
             self.status_label.setText(message)
 
     def _on_file_done(self, src: str, ok: bool, message: str):
+        action = getattr(self, "_silence_running_action", "")
+        if ok and self._current_mode() == "silence":
+            if action == "cut":
+                status_text = self.tr("已切分")
+            elif action == "export_audio":
+                status_text = self.tr("已导出")
+            else:
+                status_text = self.tr("完成")
+        else:
+            status_text = self.tr("完成") if ok else self.tr("失败")
         for widget in self._all_file_lists():
-            widget.set_status(src, self.tr("完成") if ok else self.tr("失败"))
+            widget.set_status(src, status_text)
         if ok and message:
             self._notes.append(message)
             self.status_label.setText(message)
 
     def _on_done(self, saved: list, errors: list):
         cancelled = self.worker is not None and self.worker.token.cancelled
+        action = getattr(self, "_silence_running_action", "")
+        self._silence_running_action = ""
         self.start_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         for widget in self._all_file_lists():
             widget.setEnabled(True)
 
+        preview_only = (
+            action == "cut"
+            and self._current_mode() == "silence"
+            and self._silence_result is not None
+        )
         if saved:
             self.progress.setValue(100)
-            first_name = Path(saved[0]).name
-            self.status_label.setText(
-                self.tr("完成，共 {0} 个文件：{1}").format(
-                    len(saved), first_name
+            if preview_only:
+                self.status_label.setText(
+                    self.tr("切分完成，可播放试听；确认后点击「导出音频」")
                 )
-            )
-            display_paths = "\n".join(str(p) for p in saved[:3])
-            if len(saved) > 3:
-                display_paths += self.tr("\n…共 {0} 个文件").format(len(saved))
-            InfoBar.success(
-                self.tr("处理完成"),
-                self.tr("已生成：") + "\n" + display_paths,
-                duration=8000,
-                position=InfoBarPosition.BOTTOM,
-                parent=self,
-            )
+            else:
+                first_name = Path(saved[0]).name
+                self.status_label.setText(
+                    self.tr("完成，共 {0} 个文件：{1}").format(
+                        len(saved), first_name
+                    )
+                )
+                display_paths = "\n".join(str(p) for p in saved[:3])
+                if len(saved) > 3:
+                    display_paths += self.tr("\n…共 {0} 个文件").format(len(saved))
+                InfoBar.success(
+                    self.tr("处理完成"),
+                    self.tr("已生成：") + "\n" + display_paths,
+                    duration=8000,
+                    position=InfoBarPosition.BOTTOM,
+                    parent=self,
+                )
         elif cancelled:
             self.status_label.setText(self.tr("已取消"))
         else:
@@ -4641,5 +4770,6 @@ class TranscodeInterface(QWidget):
                 pass
         try:
             self._stop_silence_playback(clear_media=True)
+            self._cleanup_silence_previews()
         except Exception:
             pass
