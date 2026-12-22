@@ -3448,6 +3448,7 @@ class SubtitleInspectorPage(QWidget):
         self._initial_state: Optional[str] = None
         self._syncing = False
         self._dirty = False
+        self._last_user_edit_time = 0.0
         self._history: List[str] = []
         self._last_history_time = 0.0
         self._wave_thread: Optional[WaveformThread] = None
@@ -5101,23 +5102,30 @@ class SubtitleInspectorPage(QWidget):
         return None, -1
 
     def _update_overlay(self, position_ms: int):
-        if self.video is None or getattr(self, "subtitle_overlay", None) is None:
-            return
-        if self._overlay_suppressed or not self.isVisible():
-            self.subtitle_overlay.hide()
+        overlay = getattr(self, "subtitle_overlay", None)
+        if not self.isVisible():
+            if overlay is not None:
+                overlay.hide()
             return
         current, current_index = self._segment_at(position_ms)
         if current is not None:
-            # 播放头进入哪一句，列表和波形上的字幕就同步高亮
+            # 播放头进入哪一句，字幕列表、文稿视图和波形就同步高亮/跟随。
+            # 这一步不能依赖预览浮层是否存在或可用，否则没有浮层时列表不会动。
             if (
                 current_index != self.current_row
                 or current_index != self.waveform._current_index
             ):
                 self._follow_playback(current_index)
+        if self.video is None or overlay is None:
+            return
+        if self._overlay_suppressed:
+            overlay.hide()
+            return
+        if current is not None:
             host = self.video.videoWidget
             if current is not self._overlay_current:
                 self._overlay_current = current
-                self.subtitle_overlay.set_segment(
+                overlay.set_segment(
                     self._overlay_text(current),
                     current.start_time,
                     current.end_time,
@@ -5125,21 +5133,26 @@ class SubtitleInspectorPage(QWidget):
                     max_width=max(160, host.width() - 40),
                 )
             else:
-                self.subtitle_overlay.set_position(position_ms)
+                overlay.set_position(position_ms)
             self._position_overlay()
-            if not self.subtitle_overlay.isVisible():
-                self.subtitle_overlay.show()
-                self.subtitle_overlay.raise_()
+            if not overlay.isVisible():
+                overlay.show()
+                overlay.raise_()
         else:
             self._overlay_current = None
-            self.subtitle_overlay.hide()
+            overlay.hide()
 
     def _follow_playback(self, row: int):
         """播放头进入新字幕：同步列表高亮，必要时平滑滚动跟随。"""
         if not (0 <= row < len(self.segments)):
             return
-        if self._is_text_editing():
-            # 正在改字时不要抢走编辑框/滚动位置
+        if (
+            self._is_text_editing()
+            and time.monotonic() - getattr(self, "_last_user_edit_time", 0.0)
+            < 1.5
+        ):
+            # 正在改字时不要抢走编辑框/滚动位置；只是把光标留在输入框里、
+            # 并没有输入时仍要跟随播放，不能因此卡住整个列表联动。
             return
         self.current_row = row
         if len(self._selected_rows) > 1:
@@ -5148,13 +5161,35 @@ class SubtitleInspectorPage(QWidget):
         else:
             self._syncing = True
             try:
-                self.table.clearSelection()
+                model = self.table.model()
+                selection = self.table.selectionModel()
+                selection.clearSelection()
+                selection.select(
+                    model.index(row, 0),
+                    QItemSelectionModel.Select | QItemSelectionModel.Rows,
+                )
+                selection.setCurrentIndex(
+                    model.index(row, 0), QItemSelectionModel.NoUpdate
+                )
             finally:
                 self._syncing = False
             self._selected_rows = [row]
             self._highlight_rows([row])
             self.waveform.set_selected_indices([row])
             self.waveform.set_current_index(row)
+        # 同步左侧文稿视图的当前行，不抢输入焦点
+        block = self.script_edit.document().findBlockByNumber(row)
+        if block.isValid():
+            cursor = self.script_edit.textCursor()
+            if cursor.blockNumber() != row:
+                cursor.setPosition(block.position())
+                previous_syncing = self._syncing
+                self._syncing = True
+                try:
+                    self.script_edit.setTextCursor(cursor)
+                finally:
+                    self._syncing = previous_syncing
+            self.script_edit.ensureCursorVisible()
         seg = self.segments[row]
         self.status_label.setText(
             self.tr("第 {0}/{1} 条 · {2} → {3}").format(
@@ -6009,6 +6044,7 @@ class SubtitleInspectorPage(QWidget):
     def _on_script_changed(self):
         if self._syncing:
             return
+        self._last_user_edit_time = time.monotonic()
         self._debounce.start()
 
     def _apply_script_edits(self):
@@ -6039,6 +6075,7 @@ class SubtitleInspectorPage(QWidget):
     def _on_item_changed(self, item: QTableWidgetItem):
         if self._syncing:
             return
+        self._last_user_edit_time = time.monotonic()
         row = item.row()
         column = item.column()
         if not (0 <= row < len(self.segments)):
