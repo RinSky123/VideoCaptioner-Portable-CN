@@ -5910,46 +5910,53 @@ class SubtitleInspectorPage(QWidget):
     def _reset_row_style(self, row: int):
         if not (0 <= row < self.table.rowCount()):
             return
-        overlong = False
-        if 0 <= row < len(self.segments):
-            overlong = (
-                count_words(self.segments[row].text or "") > self.line_limit
-            )
-        banned = getattr(self, "_banned_hits_by_row", {}).get(row)
-        for col in range(self.table.columnCount()):
-            item = self.table.item(row, col)
-            if item is None:
-                continue
-            item.setData(Qt.BackgroundRole, None)
-            item.setData(Qt.ForegroundRole, None)
-        if banned:
-            bg = QBrush(QColor(255, 82, 82, 42))
+        # 改样式会触发 itemChanged；样式不是用户编辑，不能让它反过来再清样式
+        previous_syncing = self._syncing
+        self._syncing = True
+        try:
+            overlong = False
+            if 0 <= row < len(self.segments):
+                overlong = (
+                    count_words(self.segments[row].text or "")
+                    > self.line_limit
+                )
+            banned = getattr(self, "_banned_hits_by_row", {}).get(row)
             for col in range(self.table.columnCount()):
                 item = self.table.item(row, col)
-                if item is not None:
-                    item.setBackground(bg)
-            for col in (3, 4):
-                item = self.table.item(row, col)
-                if item is not None:
-                    item.setForeground(QColor("#FF6B6B"))
-            text_item = self.table.item(row, 3)
-            if text_item is not None:
-                text_item.setToolTip(self._banned_tooltip(banned))
-            return
-        if overlong:
-            text_item = self.table.item(row, 3)
-            if text_item is not None:
-                text_item.setForeground(QColor("#F0A020"))
-                text_item.setToolTip(
-                    self.tr("超出单行上限：{0}/{1}").format(
-                        count_words(self.segments[row].text or ""),
-                        self.line_limit,
+                if item is None:
+                    continue
+                item.setData(Qt.BackgroundRole, None)
+                item.setData(Qt.ForegroundRole, None)
+            if banned:
+                bg = QBrush(QColor(255, 82, 82, 42))
+                for col in range(self.table.columnCount()):
+                    item = self.table.item(row, col)
+                    if item is not None:
+                        item.setBackground(bg)
+                for col in (3, 4):
+                    item = self.table.item(row, col)
+                    if item is not None:
+                        item.setForeground(QColor("#FF6B6B"))
+                text_item = self.table.item(row, 3)
+                if text_item is not None:
+                    text_item.setToolTip(self._banned_tooltip(banned))
+                return
+            if overlong:
+                text_item = self.table.item(row, 3)
+                if text_item is not None:
+                    text_item.setForeground(QColor("#F0A020"))
+                    text_item.setToolTip(
+                        self.tr("超出单行上限：{0}/{1}").format(
+                            count_words(self.segments[row].text or ""),
+                            self.line_limit,
+                        )
                     )
-                )
-        else:
-            text_item = self.table.item(row, 3)
-            if text_item is not None:
-                text_item.setToolTip("")
+            else:
+                text_item = self.table.item(row, 3)
+                if text_item is not None:
+                    text_item.setToolTip("")
+        finally:
+            self._syncing = previous_syncing
 
     def _highlight_rows(self, rows):
         """选中行整行绿色；只改动差集，播放跟随时不重刷整张表。"""
@@ -5959,19 +5966,24 @@ class SubtitleInspectorPage(QWidget):
             return
         green = QBrush(QColor("#28F08B"))
         dark_text = QColor("#102010")
-        # 先清掉不再选中的行（恢复超长提示色）
-        for row in previous - selected:
-            self._reset_row_style(row)
-        # 再只给新选中的行上色
-        for row in selected - previous:
-            if not (0 <= row < self.table.rowCount()):
-                continue
-            for col in range(self.table.columnCount()):
-                item = self.table.item(row, col)
-                if item is None:
+        previous_syncing = self._syncing
+        self._syncing = True
+        try:
+            # 先清掉不再选中的行（恢复超长提示色）
+            for row in previous - selected:
+                self._reset_row_style(row)
+            # 再只给新选中的行上色
+            for row in selected - previous:
+                if not (0 <= row < self.table.rowCount()):
                     continue
-                item.setBackground(green)
-                item.setForeground(dark_text)
+                for col in range(self.table.columnCount()):
+                    item = self.table.item(row, col)
+                    if item is None:
+                        continue
+                    item.setBackground(green)
+                    item.setForeground(dark_text)
+        finally:
+            self._syncing = previous_syncing
         self._highlighted_rows = selected
 
     def _highlight_row(self, selected: int):
