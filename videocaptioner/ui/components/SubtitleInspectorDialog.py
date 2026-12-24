@@ -222,17 +222,26 @@ class FlowBar(QWidget):
 
     QVBoxLayout 不支持 heightForWidth，所以这里在 resizeEvent 里自行排版
     并设置固定高度，窗口变窄时控件换行，窗口变宽时恢复一行。
+    addStretch 插入的弹性间隔在一行放得下时撑开两侧分组（左侧搜索、
+    右侧编辑按钮），放不下时分组整体换行到下一行并靠右。
     """
 
     def __init__(self, parent=None, h_spacing=6, v_spacing=6):
         super().__init__(parent)
         self._widgets = []
+        self._items = []
         self._h_spacing = int(h_spacing)
         self._v_spacing = int(v_spacing)
         self._in_relayout = False
+        self._relayout_pending = False
         self._last_width = 0
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.setMinimumHeight(0)
+
+    def addStretch(self, stretch=1):
+        self._items.append(None)
+        self._schedule_relayout()
+        self.updateGeometry()
 
     def addWidget(self, widget):
         if widget is None:
@@ -240,6 +249,7 @@ class FlowBar(QWidget):
         if widget.parent() is not self:
             widget.setParent(self)
         self._widgets.append(widget)
+        self._items.append(widget)
         widget.installEventFilter(self)
         widget.show()
         self._in_relayout = True
@@ -263,10 +273,12 @@ class FlowBar(QWidget):
         return super().event(event)
 
     def _schedule_relayout(self):
-        if not self._in_relayout:
+        if not self._in_relayout and not self._relayout_pending:
+            self._relayout_pending = True
             QTimer.singleShot(0, self._relayout_current)
 
     def _relayout_current(self):
+        self._relayout_pending = False
         if self._in_relayout:
             return
         self._do_layout(max(1, self.width()))
@@ -281,39 +293,347 @@ class FlowBar(QWidget):
             finally:
                 self._in_relayout = False
 
+    @staticmethod
+    def _measure(widget):
+        hint = widget.sizeHint()
+        ww = max(widget.minimumWidth(), hint.width())
+        hh = max(widget.minimumHeight(), hint.height())
+        if widget.maximumWidth() < ww:
+            ww = max(widget.minimumWidth(), widget.maximumWidth())
+        return ww, hh
+
     def _do_layout(self, width):
         margins = self.contentsMargins()
         left = margins.left()
         top = margins.top()
         avail = max(1, width - margins.left() - margins.right())
-        x = left
-        y = top
-        line_height = 0
+        entries = []
+        for item in self._items:
+            if item is None:
+                entries.append(None)
+            elif not item.isHidden():
+                ww, hh = self._measure(item)
+                entries.append((item, ww, hh))
+        while entries and entries[0] is None:
+            entries.pop(0)
+        while entries and entries[-1] is None:
+            entries.pop()
         placements = []
-        for widget in self._widgets:
-            if widget.isHidden():
-                continue
-            hint = widget.sizeHint()
-            ww = max(widget.minimumWidth(), hint.width())
-            hh = max(widget.minimumHeight(), hint.height())
-            if widget.maximumWidth() < ww:
-                ww = max(widget.minimumWidth(), widget.maximumWidth())
-            if x > left and x + ww > left + avail + 1:
-                x = left
-                y += line_height + self._v_spacing
-                line_height = 0
-            placements.append((widget, x, y, ww, hh))
-            x += ww + self._h_spacing
-            line_height = max(line_height, hh)
-        total = (y - top) + line_height + margins.top() + margins.bottom()
-        if not placements:
-            total = margins.top() + margins.bottom()
+        if not entries:
+            target = margins.top() + margins.bottom()
+            if self.minimumHeight() != target or self.maximumHeight() != target:
+                self.setFixedHeight(target)
+            self._last_width = width
+            return
+        visible_count = sum(1 for entry in entries if entry is not None)
+        natural = sum(
+            entry[1] for entry in entries if entry is not None
+        ) + self._h_spacing * max(0, visible_count - 1)
+        if natural <= avail:
+            stretches = sum(1 for entry in entries if entry is None)
+            extra = (
+                max(0.0, (avail - natural) / stretches) if stretches else 0.0
+            )
+            x = float(left)
+            line_height = 0
+            for entry in entries:
+                if entry is None:
+                    x += extra
+                    continue
+                widget, ww, hh = entry
+                placements.append((widget, int(round(x)), top, ww, hh))
+                x += ww + self._h_spacing
+                line_height = max(line_height, hh)
+            total = top + line_height + margins.bottom()
+        else:
+            # 按弹性间隔分组：第一组左对齐，后续分组整体靠右换行
+            groups = []
+            current = []
+            for entry in entries:
+                if entry is None:
+                    if current:
+                        groups.append(current)
+                    current = []
+                else:
+                    current.append(entry)
+            if current:
+                groups.append(current)
+            y = top
+            for group_index, group in enumerate(groups):
+                lines = []
+                line = []
+                line_width = 0
+                for entry in group:
+                    _, ww, _ = entry
+                    needed = (
+                        ww
+                        if not line
+                        else line_width + self._h_spacing + ww
+                    )
+                    if line and needed > avail + 1:
+                        lines.append(line)
+                        line = [entry]
+                        line_width = ww
+                    else:
+                        line.append(entry)
+                        line_width = needed
+                if line:
+                    lines.append(line)
+                for line_items in lines:
+                    line_w = sum(
+                        entry[1] for entry in line_items
+                    ) + self._h_spacing * (len(line_items) - 1)
+                    x = (
+                        left
+                        if group_index == 0
+                        else left + avail - line_w
+                    )
+                    line_height = 0
+                    for widget, ww, hh in line_items:
+                        placements.append(
+                            (widget, int(round(x)), y, ww, hh)
+                        )
+                        x += ww + self._h_spacing
+                        line_height = max(line_height, hh)
+                    y += line_height + self._v_spacing
+            total = y - self._v_spacing + margins.bottom()
         for widget, wx, wy, ww, hh in placements:
             widget.setGeometry(wx, wy, ww, hh)
         target = max(0, int(total))
         if self.minimumHeight() != target or self.maximumHeight() != target:
             self.setFixedHeight(target)
         self._last_width = width
+
+
+class HeaderBar(QWidget):
+    """检查字幕页顶部栏。
+
+    宽度足够时与上一版一致：返回、标题、路径在左，校正时间轴到全屏检查
+    的全部操作与保存按钮都在同一行靠右；窗口变窄时先压缩路径文字，
+    再让右侧按钮自动换行并保持右对齐。
+    """
+
+    PATH_MIN_WIDTH = 72
+
+    def __init__(self, parent=None, h_spacing=6, v_spacing=6):
+        super().__init__(parent)
+        self._lead = []
+        self._path = None
+        self._buttons = []
+        self._h_spacing = int(h_spacing)
+        self._v_spacing = int(v_spacing)
+        self._last_width = 0
+        self._layout_depth = 0
+        self._relayout_pending = False
+        self.on_path_width_changed = None
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumWidth(0)
+
+    def addLead(self, widget):
+        widget.setParent(self)
+        self._lead.append(widget)
+        widget.installEventFilter(self)
+        widget.show()
+        self._schedule_relayout()
+
+    def setPathLabel(self, widget):
+        widget.setParent(self)
+        self._path = widget
+        widget.installEventFilter(self)
+        widget.show()
+        self._schedule_relayout()
+
+    def addButton(self, widget):
+        widget.setParent(self)
+        self._buttons.append(widget)
+        widget.installEventFilter(self)
+        widget.show()
+        self._schedule_relayout()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.ShowToParent, QEvent.HideToParent):
+            self._schedule_relayout()
+        return super().eventFilter(obj, event)
+
+    def event(self, event):
+        if event.type() == QEvent.LayoutRequest and not self._layout_depth:
+            self._schedule_relayout()
+        return super().event(event)
+
+    def _schedule_relayout(self):
+        if not self._layout_depth and not self._relayout_pending:
+            self._relayout_pending = True
+            QTimer.singleShot(0, self._relayout_current)
+
+    def _relayout_current(self):
+        self._relayout_pending = False
+        if self._layout_depth:
+            return
+        self._do_layout(max(1, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = max(1, event.size().width())
+        if width != self._last_width:
+            self._layout_depth += 1
+            try:
+                self._do_layout(width)
+            finally:
+                self._layout_depth -= 1
+
+    @staticmethod
+    def _measure(widget):
+        hint = widget.sizeHint()
+        ww = max(widget.minimumWidth(), hint.width())
+        hh = max(widget.minimumHeight(), hint.height())
+        return ww, hh
+
+    def _do_layout(self, width):
+        margins = self.contentsMargins()
+        left = margins.left()
+        top = margins.top()
+        avail = max(1, width - margins.left() - margins.right())
+        h = self._h_spacing
+        lead = []
+        for widget in self._lead:
+            if not widget.isHidden():
+                lead.append((widget, *self._measure(widget)))
+        buttons = []
+        for widget in self._buttons:
+            if not widget.isHidden():
+                buttons.append((widget, *self._measure(widget)))
+        path = None
+        if self._path is not None and not self._path.isHidden():
+            path = self._path
+        lead_w = sum(item[1] for item in lead) + h * max(0, len(lead) - 1)
+        buttons_w = sum(item[1] for item in buttons) + h * max(
+            0, len(buttons) - 1
+        )
+        path_x = left + lead_w + (h if lead else 0)
+        path_room = left + avail - path_x
+        min_path = min(self.PATH_MIN_WIDTH, max(0, path_room))
+        if buttons:
+            need_path = min_path + h if path is not None else 0
+            if buttons_w + need_path <= max(0, path_room):
+                one_line = True
+            else:
+                one_line = False
+        else:
+            one_line = True
+        placements = []
+        if one_line:
+            line_h = 0
+            for widget, ww, hh in lead:
+                line_h = max(line_h, hh)
+            for widget, ww, hh in buttons:
+                line_h = max(line_h, hh)
+            path_ww = path_hh = 0
+            button_x = left + avail - buttons_w
+            path_w = max(0, button_x - h - path_x) if buttons else path_room
+            if path is not None:
+                _, path_hh = self._measure(path)
+                path_ww = path_w
+                line_h = max(line_h, path_hh)
+            x = left
+            for widget, ww, hh in lead:
+                placements.append(
+                    (widget, int(round(x)),
+                     top + (line_h - hh) // 2, ww, hh)
+                )
+                x += ww + h
+            if path is not None:
+                placements.append(
+                    (path, int(round(path_x)),
+                     top + (line_h - path_hh) // 2, path_ww, path_hh)
+                )
+            x = button_x
+            for widget, ww, hh in buttons:
+                placements.append(
+                    (widget, int(round(x)),
+                     top + (line_h - hh) // 2, ww, hh)
+                )
+                x += ww + h
+            total_height = top + line_h + margins.bottom()
+        else:
+            line_h = 0
+            for widget, ww, hh in lead:
+                line_h = max(line_h, hh)
+            path_ww = path_hh = 0
+            if path is not None:
+                _, path_hh = self._measure(path)
+                path_ww = max(0, int(round(left + avail - path_x)))
+                line_h = max(line_h, path_hh)
+            x = left
+            for widget, ww, hh in lead:
+                placements.append(
+                    (widget, int(round(x)),
+                     top + (line_h - hh) // 2, ww, hh)
+                )
+                x += ww + h
+            if path is not None:
+                placements.append(
+                    (path, int(round(path_x)),
+                     top + (line_h - path_hh) // 2, path_ww, path_hh)
+                )
+            y = top + line_h + self._v_spacing
+            lines = []
+            line = []
+            line_w = 0
+            for item in buttons:
+                _, ww, _ = item
+                needed = ww if not line else line_w + h + ww
+                if line and needed > avail + 1:
+                    lines.append(line)
+                    line = [item]
+                    line_w = ww
+                else:
+                    line.append(item)
+                    line_w = needed
+            if line:
+                lines.append(line)
+            for line_items in lines:
+                line_w = sum(item[1] for item in line_items) + h * (
+                    len(line_items) - 1
+                )
+                x = left + avail - line_w
+                bottom_h = max(item[2] for item in line_items)
+                for widget, ww, hh in line_items:
+                    placements.append(
+                        (widget, int(round(x)),
+                         y + (bottom_h - hh) // 2, ww, hh)
+                    )
+                    x += ww + h
+                y += bottom_h + self._v_spacing
+            total_height = y - self._v_spacing + margins.bottom()
+        old_path_rect = None
+        if self._path is not None:
+            old_path_rect = (
+                self._path.x(), self._path.y(),
+                self._path.width(), self._path.height(),
+            )
+        changed = False
+        for widget, wx, wy, ww, hh in placements:
+            if (
+                widget.x(), widget.y(),
+                widget.width(), widget.height(),
+            ) != (wx, wy, ww, hh):
+                widget.setGeometry(wx, wy, ww, hh)
+                changed = True
+        target = max(0, int(total_height))
+        if self.minimumHeight() != target or self.maximumHeight() != target:
+            self.setFixedHeight(target)
+        self._last_width = width
+        path_changed = False
+        if self._path is not None:
+            path_changed = old_path_rect != (
+                self._path.x(), self._path.y(),
+                self._path.width(), self._path.height(),
+            )
+        if path_changed and self.on_path_width_changed is not None:
+            try:
+                self.on_path_width_changed()
+            except Exception:
+                pass
 
 
 class KaraokeOverlay(QWidget):
@@ -3911,14 +4231,15 @@ class SubtitleInspectorPage(QWidget):
         root.setContentsMargins(24, 16, 24, 16)
         root.setSpacing(10)
 
-        # 顶部：返回 + 标题 + 视图 + 保存 + 全屏
-        top = QHBoxLayout()
+        # 顶部：返回 + 标题 + 路径 + 全部操作/保存按钮同一行靠右
+        top_bar = HeaderBar(self, 6, 6)
+        self.top_bar = top_bar
         self.back_button = PushButton(self.tr("返回"), self, icon=FIF.RETURN)
         self.back_button.clicked.connect(self.maybe_back)
-        top.addWidget(self.back_button)
+        top_bar.addLead(self.back_button)
 
         self.title = TitleLabel(self.tr("精准检查字幕"), self)
-        top.addWidget(self.title)
+        top_bar.addLead(self.title)
         self.path_label = CaptionLabel(
             self.subtitle_path or self.tr("未加载字幕"), self
         )
@@ -3928,12 +4249,7 @@ class SubtitleInspectorPage(QWidget):
         )
         self.path_label.setMinimumWidth(0)
         self.path_label.setToolTip(self.subtitle_path or "")
-        top.addWidget(self.path_label, 1)
-
-        # 第二行工具条：保持上一版的右对齐布局
-        tools_row = QHBoxLayout()
-        tools_row.setSpacing(6)
-        tools_row.addStretch(1)
+        top_bar.setPathLabel(self.path_label)
 
         self.align_button = PushButton(
             self.tr("校正时间轴"), self, icon=FIF.ALIGNMENT
@@ -3945,7 +4261,7 @@ class SubtitleInspectorPage(QWidget):
             )
         )
         self.align_button.clicked.connect(self.auto_align_timeline)
-        tools_row.addWidget(self.align_button)
+        top_bar.addButton(self.align_button)
 
         self.restore_button = PushButton(
             self.tr("恢复初始状态"), self, icon=FIF.HISTORY
@@ -3954,14 +4270,14 @@ class SubtitleInspectorPage(QWidget):
             self.tr("把字幕恢复到刚打开时的状态（可用 Ctrl+Z 撤回这次恢复）")
         )
         self.restore_button.clicked.connect(self.restore_initial_state)
-        tools_row.addWidget(self.restore_button)
+        top_bar.addButton(self.restore_button)
 
         self.import_button = PushButton(
             self.tr("导入字幕"), self, icon=FIF.DOCUMENT
         )
         self.import_button.setToolTip(self.tr("导入或更换当前校对的主字幕"))
         self.import_button.clicked.connect(self.import_subtitle)
-        tools_row.addWidget(self.import_button)
+        top_bar.addButton(self.import_button)
 
         self.multitrack_check = CheckBox(self.tr("多轨校对"), self)
         self.multitrack_check.setToolTip(
@@ -3969,7 +4285,7 @@ class SubtitleInspectorPage(QWidget):
         )
         self.multitrack_check.setChecked(bool(self._multitrack))
         self.multitrack_check.toggled.connect(self._on_multitrack_toggled)
-        tools_row.addWidget(self.multitrack_check)
+        top_bar.addButton(self.multitrack_check)
 
         self.view_combo = ComboBox(self)
         self.view_combo.addItems(
@@ -3983,11 +4299,11 @@ class SubtitleInspectorPage(QWidget):
         self.view_combo.setMaxVisibleItems(4)
         self.view_combo.setMinimumWidth(130)
         self.view_combo.currentIndexChanged.connect(self._on_view_mode_changed)
-        tools_row.addWidget(self.view_combo)
+        top_bar.addButton(self.view_combo)
 
         self.save_button = PrimaryPushButton(self.tr("保存"), self, icon=FIF.SAVE)
         self.save_button.clicked.connect(self.save_subtitle)
-        top.addWidget(self.save_button)
+        top_bar.addButton(self.save_button)
 
         self.save_as_button = PushButton(
             self.tr("另存为"), self, icon=FIF.SAVE_AS
@@ -3996,15 +4312,15 @@ class SubtitleInspectorPage(QWidget):
             self.tr("把当前字幕另存到其他位置")
         )
         self.save_as_button.clicked.connect(self.save_subtitle_as)
-        top.addWidget(self.save_as_button)
+        top_bar.addButton(self.save_as_button)
 
         self.fullscreen_button = PushButton(
             self.tr("全屏检查"), self, icon=FIF.FULL_SCREEN
         )
         self.fullscreen_button.clicked.connect(self.open_fullscreen)
-        top.addWidget(self.fullscreen_button)
-        root.addLayout(top)
-        root.addLayout(tools_row)
+        top_bar.addButton(self.fullscreen_button)
+        top_bar.on_path_width_changed = self._update_path_label
+        root.addWidget(top_bar)
 
         # 多轨校对的模式栏：只在开关打开时出现
         self.multitrack_bar = FlowBar(self, 8, 6)
@@ -4085,6 +4401,7 @@ class SubtitleInspectorPage(QWidget):
         self.replace_all_button = PushButton(self.tr("全部替换"), self)
         self.replace_all_button.clicked.connect(self.replace_all)
         search_row.addWidget(self.replace_all_button)
+        search_row.addStretch(1)
 
         self.add_empty_button = PushButton(self.tr("加空字幕"), self, icon=FIF.ADD)
         self.add_empty_button.clicked.connect(self.insert_empty_row)
