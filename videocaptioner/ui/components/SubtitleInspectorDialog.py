@@ -3930,8 +3930,10 @@ class SubtitleInspectorPage(QWidget):
         self.path_label.setToolTip(self.subtitle_path or "")
         top.addWidget(self.path_label, 1)
 
-        # 第二行工具条：窗口变窄时自动换行，按钮不再被截断
-        tools_flow = FlowBar(self, 6, 6)
+        # 第二行工具条：保持上一版的右对齐布局
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(6)
+        tools_row.addStretch(1)
 
         self.align_button = PushButton(
             self.tr("校正时间轴"), self, icon=FIF.ALIGNMENT
@@ -3943,7 +3945,7 @@ class SubtitleInspectorPage(QWidget):
             )
         )
         self.align_button.clicked.connect(self.auto_align_timeline)
-        tools_flow.addWidget(self.align_button)
+        tools_row.addWidget(self.align_button)
 
         self.restore_button = PushButton(
             self.tr("恢复初始状态"), self, icon=FIF.HISTORY
@@ -3952,14 +3954,14 @@ class SubtitleInspectorPage(QWidget):
             self.tr("把字幕恢复到刚打开时的状态（可用 Ctrl+Z 撤回这次恢复）")
         )
         self.restore_button.clicked.connect(self.restore_initial_state)
-        tools_flow.addWidget(self.restore_button)
+        tools_row.addWidget(self.restore_button)
 
         self.import_button = PushButton(
             self.tr("导入字幕"), self, icon=FIF.DOCUMENT
         )
         self.import_button.setToolTip(self.tr("导入或更换当前校对的主字幕"))
         self.import_button.clicked.connect(self.import_subtitle)
-        tools_flow.addWidget(self.import_button)
+        tools_row.addWidget(self.import_button)
 
         self.multitrack_check = CheckBox(self.tr("多轨校对"), self)
         self.multitrack_check.setToolTip(
@@ -3967,7 +3969,7 @@ class SubtitleInspectorPage(QWidget):
         )
         self.multitrack_check.setChecked(bool(self._multitrack))
         self.multitrack_check.toggled.connect(self._on_multitrack_toggled)
-        tools_flow.addWidget(self.multitrack_check)
+        tools_row.addWidget(self.multitrack_check)
 
         self.view_combo = ComboBox(self)
         self.view_combo.addItems(
@@ -3981,11 +3983,11 @@ class SubtitleInspectorPage(QWidget):
         self.view_combo.setMaxVisibleItems(4)
         self.view_combo.setMinimumWidth(130)
         self.view_combo.currentIndexChanged.connect(self._on_view_mode_changed)
-        tools_flow.addWidget(self.view_combo)
+        tools_row.addWidget(self.view_combo)
 
         self.save_button = PrimaryPushButton(self.tr("保存"), self, icon=FIF.SAVE)
         self.save_button.clicked.connect(self.save_subtitle)
-        tools_flow.addWidget(self.save_button)
+        top.addWidget(self.save_button)
 
         self.save_as_button = PushButton(
             self.tr("另存为"), self, icon=FIF.SAVE_AS
@@ -3994,15 +3996,15 @@ class SubtitleInspectorPage(QWidget):
             self.tr("把当前字幕另存到其他位置")
         )
         self.save_as_button.clicked.connect(self.save_subtitle_as)
-        tools_flow.addWidget(self.save_as_button)
+        top.addWidget(self.save_as_button)
 
         self.fullscreen_button = PushButton(
             self.tr("全屏检查"), self, icon=FIF.FULL_SCREEN
         )
         self.fullscreen_button.clicked.connect(self.open_fullscreen)
-        tools_flow.addWidget(self.fullscreen_button)
+        top.addWidget(self.fullscreen_button)
         root.addLayout(top)
-        root.addWidget(tools_flow)
+        root.addLayout(tools_row)
 
         # 多轨校对的模式栏：只在开关打开时出现
         self.multitrack_bar = FlowBar(self, 8, 6)
