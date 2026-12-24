@@ -73,6 +73,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidgetItem,
     QPlainTextEdit,
@@ -214,6 +215,105 @@ def _current_text(seg: ASRDataSeg, layout: SubtitleLayoutEnum) -> str:
     if layout == SubtitleLayoutEnum.TRANSLATE_ON_TOP:
         return "\n".join(x for x in (translated, original) if x)
     return original
+
+
+class FlowBar(QWidget):
+    """按可用宽度自动换行的工具条容器。
+
+    QVBoxLayout 不支持 heightForWidth，所以这里在 resizeEvent 里自行排版
+    并设置固定高度，窗口变窄时控件换行，窗口变宽时恢复一行。
+    """
+
+    def __init__(self, parent=None, h_spacing=6, v_spacing=6):
+        super().__init__(parent)
+        self._widgets = []
+        self._h_spacing = int(h_spacing)
+        self._v_spacing = int(v_spacing)
+        self._in_relayout = False
+        self._last_width = 0
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setMinimumHeight(0)
+
+    def addWidget(self, widget):
+        if widget is None:
+            return
+        if widget.parent() is not self:
+            widget.setParent(self)
+        self._widgets.append(widget)
+        widget.installEventFilter(self)
+        widget.show()
+        self._in_relayout = True
+        try:
+            self._do_layout(max(320, self.width() or 900))
+        finally:
+            self._in_relayout = False
+        self.updateGeometry()
+
+    def eventFilter(self, obj, event):
+        if (
+            obj in self._widgets
+            and event.type() in (QEvent.ShowToParent, QEvent.HideToParent)
+        ):
+            self._schedule_relayout()
+        return super().eventFilter(obj, event)
+
+    def event(self, event):
+        if event.type() == QEvent.LayoutRequest and not self._in_relayout:
+            self._schedule_relayout()
+        return super().event(event)
+
+    def _schedule_relayout(self):
+        if not self._in_relayout:
+            QTimer.singleShot(0, self._relayout_current)
+
+    def _relayout_current(self):
+        if self._in_relayout:
+            return
+        self._do_layout(max(1, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = max(1, event.size().width())
+        if width != self._last_width:
+            self._in_relayout = True
+            try:
+                self._do_layout(width)
+            finally:
+                self._in_relayout = False
+
+    def _do_layout(self, width):
+        margins = self.contentsMargins()
+        left = margins.left()
+        top = margins.top()
+        avail = max(1, width - margins.left() - margins.right())
+        x = left
+        y = top
+        line_height = 0
+        placements = []
+        for widget in self._widgets:
+            if widget.isHidden():
+                continue
+            hint = widget.sizeHint()
+            ww = max(widget.minimumWidth(), hint.width())
+            hh = max(widget.minimumHeight(), hint.height())
+            if widget.maximumWidth() < ww:
+                ww = max(widget.minimumWidth(), widget.maximumWidth())
+            if x > left and x + ww > left + avail + 1:
+                x = left
+                y += line_height + self._v_spacing
+                line_height = 0
+            placements.append((widget, x, y, ww, hh))
+            x += ww + self._h_spacing
+            line_height = max(line_height, hh)
+        total = (y - top) + line_height + margins.top() + margins.bottom()
+        if not placements:
+            total = margins.top() + margins.bottom()
+        for widget, wx, wy, ww, hh in placements:
+            widget.setGeometry(wx, wy, ww, hh)
+        target = max(0, int(total))
+        if self.minimumHeight() != target or self.maximumHeight() != target:
+            self.setFixedHeight(target)
+        self._last_width = width
 
 
 class KaraokeOverlay(QWidget):
@@ -3523,6 +3623,12 @@ class SubtitleInspectorPage(QWidget):
         self._play_clock.setInterval(_screen_frame_interval())
         self._play_clock.timeout.connect(self._play_clock_tick)
         self._play_clock.start()
+        # 窗口宽度变化后重新计算自动换行行高
+        self._compact_time_columns = False
+        self._fit_rows_timer = QTimer(self)
+        self._fit_rows_timer.setSingleShot(True)
+        self._fit_rows_timer.setInterval(160)
+        self._fit_rows_timer.timeout.connect(self._on_resize_fit_rows)
         self.fps = get_video_fps(self.video_path) if self.video_path else 25.0
 
         self.setObjectName("SubtitleInspectorPage")
@@ -3718,7 +3824,7 @@ class SubtitleInspectorPage(QWidget):
         self._selected_rows = []
         self._history.clear()
         self._dirty = False
-        self.path_label.setText(self.subtitle_path)
+        self._update_path_label()
         self._rebuild_all()
         self._capture_initial_state()
         if self.segments:
@@ -3787,6 +3893,18 @@ class SubtitleInspectorPage(QWidget):
         self.waveform.set_position(0)
         self._update_empty_state()
 
+    def _update_path_label(self):
+        if not hasattr(self, "path_label"):
+            return
+        text = self.subtitle_path or self.tr("未加载字幕")
+        width = max(20, self.path_label.width() - 2)
+        elided = self.path_label.fontMetrics().elidedText(
+            text, Qt.ElideMiddle, width
+        )
+        if self.path_label.text() != elided:
+            self.path_label.setText(elided)
+        self.path_label.setToolTip(self.subtitle_path or text)
+
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -3809,8 +3927,11 @@ class SubtitleInspectorPage(QWidget):
             QSizePolicy.Ignored, QSizePolicy.Preferred
         )
         self.path_label.setMinimumWidth(0)
-        top.addWidget(self.path_label)
-        top.addStretch(1)
+        self.path_label.setToolTip(self.subtitle_path or "")
+        top.addWidget(self.path_label, 1)
+
+        # 第二行工具条：窗口变窄时自动换行，按钮不再被截断
+        tools_flow = FlowBar(self, 6, 6)
 
         self.align_button = PushButton(
             self.tr("校正时间轴"), self, icon=FIF.ALIGNMENT
@@ -3822,7 +3943,7 @@ class SubtitleInspectorPage(QWidget):
             )
         )
         self.align_button.clicked.connect(self.auto_align_timeline)
-        top.addWidget(self.align_button)
+        tools_flow.addWidget(self.align_button)
 
         self.restore_button = PushButton(
             self.tr("恢复初始状态"), self, icon=FIF.HISTORY
@@ -3831,14 +3952,14 @@ class SubtitleInspectorPage(QWidget):
             self.tr("把字幕恢复到刚打开时的状态（可用 Ctrl+Z 撤回这次恢复）")
         )
         self.restore_button.clicked.connect(self.restore_initial_state)
-        top.addWidget(self.restore_button)
+        tools_flow.addWidget(self.restore_button)
 
         self.import_button = PushButton(
             self.tr("导入字幕"), self, icon=FIF.DOCUMENT
         )
         self.import_button.setToolTip(self.tr("导入或更换当前校对的主字幕"))
         self.import_button.clicked.connect(self.import_subtitle)
-        top.addWidget(self.import_button)
+        tools_flow.addWidget(self.import_button)
 
         self.multitrack_check = CheckBox(self.tr("多轨校对"), self)
         self.multitrack_check.setToolTip(
@@ -3846,7 +3967,7 @@ class SubtitleInspectorPage(QWidget):
         )
         self.multitrack_check.setChecked(bool(self._multitrack))
         self.multitrack_check.toggled.connect(self._on_multitrack_toggled)
-        top.addWidget(self.multitrack_check)
+        tools_flow.addWidget(self.multitrack_check)
 
         self.view_combo = ComboBox(self)
         self.view_combo.addItems(
@@ -3860,11 +3981,11 @@ class SubtitleInspectorPage(QWidget):
         self.view_combo.setMaxVisibleItems(4)
         self.view_combo.setMinimumWidth(130)
         self.view_combo.currentIndexChanged.connect(self._on_view_mode_changed)
-        top.addWidget(self.view_combo)
+        tools_flow.addWidget(self.view_combo)
 
         self.save_button = PrimaryPushButton(self.tr("保存"), self, icon=FIF.SAVE)
         self.save_button.clicked.connect(self.save_subtitle)
-        top.addWidget(self.save_button)
+        tools_flow.addWidget(self.save_button)
 
         self.save_as_button = PushButton(
             self.tr("另存为"), self, icon=FIF.SAVE_AS
@@ -3873,20 +3994,19 @@ class SubtitleInspectorPage(QWidget):
             self.tr("把当前字幕另存到其他位置")
         )
         self.save_as_button.clicked.connect(self.save_subtitle_as)
-        top.addWidget(self.save_as_button)
+        tools_flow.addWidget(self.save_as_button)
 
         self.fullscreen_button = PushButton(
             self.tr("全屏检查"), self, icon=FIF.FULL_SCREEN
         )
         self.fullscreen_button.clicked.connect(self.open_fullscreen)
-        top.addWidget(self.fullscreen_button)
+        tools_flow.addWidget(self.fullscreen_button)
         root.addLayout(top)
+        root.addWidget(tools_flow)
 
         # 多轨校对的模式栏：只在开关打开时出现
-        self.multitrack_bar = QWidget(self)
-        mt_layout = QHBoxLayout(self.multitrack_bar)
-        mt_layout.setContentsMargins(0, 0, 0, 0)
-        mt_layout.setSpacing(8)
+        self.multitrack_bar = FlowBar(self, 8, 6)
+        mt_layout = self.multitrack_bar
         mt_layout.addWidget(
             CaptionLabel(self.tr("多轨显示"), self.multitrack_bar)
         )
@@ -3926,7 +4046,6 @@ class SubtitleInspectorPage(QWidget):
         )
         mt_layout.addWidget(self.reference_clear_button)
 
-        mt_layout.addStretch(1)
         self.multitrack_hint = CaptionLabel("", self.multitrack_bar)
         self.multitrack_hint.setStyleSheet(f"color: {self._dimmer_text};")
         mt_layout.addWidget(self.multitrack_hint)
@@ -3935,11 +4054,12 @@ class SubtitleInspectorPage(QWidget):
         self._update_multitrack_bar()
 
         # 搜索 / 替换
-        search_row = QHBoxLayout()
+        search_bar = FlowBar(self, 6, 6)
+        search_row = search_bar
         self.search_edit = LineEdit(self)
         self.search_edit.setPlaceholderText(self.tr("搜索字幕…"))
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(170)
+        self.search_edit.setMinimumWidth(140)
         self.search_edit.returnPressed.connect(self.find_next)
         search_row.addWidget(self.search_edit)
 
@@ -3953,7 +4073,7 @@ class SubtitleInspectorPage(QWidget):
 
         self.replace_edit = LineEdit(self)
         self.replace_edit.setPlaceholderText(self.tr("替换为…"))
-        self.replace_edit.setMinimumWidth(130)
+        self.replace_edit.setMinimumWidth(100)
         search_row.addWidget(self.replace_edit)
 
         self.replace_button = PushButton(self.tr("替换"), self)
@@ -3964,7 +4084,6 @@ class SubtitleInspectorPage(QWidget):
         self.replace_all_button.clicked.connect(self.replace_all)
         search_row.addWidget(self.replace_all_button)
 
-        search_row.addStretch(1)
         self.add_empty_button = PushButton(self.tr("加空字幕"), self, icon=FIF.ADD)
         self.add_empty_button.clicked.connect(self.insert_empty_row)
         search_row.addWidget(self.add_empty_button)
@@ -4008,7 +4127,7 @@ class SubtitleInspectorPage(QWidget):
         self.overlong_label = CaptionLabel("", self)
         self.overlong_label.setStyleSheet("color: #F0A020;")
         search_row.addWidget(self.overlong_label)
-        root.addLayout(search_row)
+        root.addWidget(search_bar)
 
         # 三栏主体
         self.splitter = QSplitter(Qt.Horizontal, self)
@@ -4041,6 +4160,7 @@ class SubtitleInspectorPage(QWidget):
         # 文稿框里 Shift+回车 也要能拆分，不能让它只插入换行
         self.script_edit.installEventFilter(self)
         script_layout.addWidget(self.script_edit, 1)
+        self.script_pane.setMinimumWidth(100)
         self.splitter.addWidget(self.script_pane)
 
         # 中：字幕列表
@@ -4077,6 +4197,8 @@ class SubtitleInspectorPage(QWidget):
         self.empty_label.clicked.connect(self.import_subtitle)
         self.empty_label.hide()
         table_layout.addWidget(self.table, 1)
+        self.table_pane.setMinimumWidth(160)
+        self.table.setMinimumWidth(160)
         self.splitter.addWidget(self.table_pane)
 
         # 右：视频预览
@@ -4086,7 +4208,7 @@ class SubtitleInspectorPage(QWidget):
         video_layout.setSpacing(6)
         video_layout.addWidget(BodyLabel(self.tr("视频预览"), self.video_pane))
         self.video_holder = QWidget(self.video_pane)
-        self.video_holder.setMinimumWidth(360)
+        self.video_holder.setMinimumWidth(160)
         self.video_holder.setAttribute(Qt.WA_StyledBackground, True)
         self.video_holder.setStyleSheet(
             "background-color:%s;border:none;border-radius:0;"
@@ -4100,6 +4222,7 @@ class SubtitleInspectorPage(QWidget):
         self.video_placeholder.setGeometry(0, 0, 360, 240)
         self.video_placeholder.clicked.connect(self.import_media)
         video_layout.addWidget(self.video_holder, 1)
+        self.video_pane.setMinimumWidth(180)
         self.splitter.addWidget(self.video_pane)
 
         self.splitter.setStretchFactor(0, 3)
@@ -4157,11 +4280,11 @@ class SubtitleInspectorPage(QWidget):
         self.wave_scroll.valueChanged.connect(self._on_wave_scroll)
         root.addWidget(self.wave_scroll)
 
-        bottom = QHBoxLayout()
+        bottom_bar = FlowBar(self, 10, 6)
+        bottom = bottom_bar
         self.status_label = CaptionLabel(self.tr("未选择字幕"), self)
         bottom.addWidget(self.status_label)
 
-        bottom.addSpacing(16)
         self.fixed_playhead_check = CheckBox(
             self.tr("播放头固定居中"), self
         )
@@ -4185,7 +4308,6 @@ class SubtitleInspectorPage(QWidget):
         )
         bottom.addWidget(self.fixed_playhead_check)
 
-        bottom.addSpacing(16)
         self.drag_preview_check = CheckBox(self.tr("拖动实时预览"), self)
         self.drag_preview_check.setToolTip(
             self.tr(
@@ -4206,7 +4328,6 @@ class SubtitleInspectorPage(QWidget):
         )
         bottom.addWidget(self.drag_preview_check)
 
-        bottom.addSpacing(16)
         bottom.addWidget(CaptionLabel(self.tr("波形"), self))
         self.zoom_out_button = PushButton("−", self)
         self.zoom_out_button.setFixedWidth(34)
@@ -4221,7 +4342,6 @@ class SubtitleInspectorPage(QWidget):
         self.zoom_in_button.clicked.connect(lambda: self._zoom_waveform(0.625))
         bottom.addWidget(self.zoom_in_button)
 
-        bottom.addStretch(1)
         self.hint_label = CaptionLabel(
             self.tr("空格播放 · ←/→ 逐帧 · Del 删除"),
             self,
@@ -4235,7 +4355,7 @@ class SubtitleInspectorPage(QWidget):
         )
         self.hint_label.setStyleSheet(f"color: {self._dimmer_text};")
         bottom.addWidget(self.hint_label)
-        root.addLayout(bottom)
+        root.addWidget(bottom_bar)
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -4483,9 +4603,10 @@ class SubtitleInspectorPage(QWidget):
                 column,
                 QHeaderView.Stretch if column >= 3 else QHeaderView.Fixed,
             )
-        self.table.setColumnWidth(0, 228 if self._multitrack else 265)
-        self.table.setColumnWidth(1, 60 if self._multitrack else 72)
-        self.table.setColumnWidth(2, 46 if self._multitrack else 54)
+        # 给文本列留足空间：小窗口下时间/时长/字数列更紧凑
+        self.table.setColumnWidth(0, 198 if self._multitrack else 205)
+        self.table.setColumnWidth(1, 66 if self._multitrack else 70)
+        self.table.setColumnWidth(2, 36 if self._multitrack else 38)
         self.table.setItemDelegateForColumn(
             3, SubtitleTextDelegate(self, self.table)
         )
@@ -4493,6 +4614,43 @@ class SubtitleInspectorPage(QWidget):
             self.table.setItemDelegateForColumn(
                 4, SubtitleTextDelegate(self, self.table)
             )
+        self._apply_compact_columns()
+
+    def _time_display(self, seg: ASRDataSeg) -> str:
+        start = _format_ms(seg.start_time)
+        end = _format_ms(seg.end_time)
+        if getattr(self, "_compact_time_columns", False):
+            return f"{start}\n~ {end}"
+        return f"{start} ~ {end}"
+
+    def _apply_compact_columns(self):
+        """表宽较窄时把时间列改成两行显示，给字幕文本留出空间。"""
+        if not hasattr(self, "table"):
+            return
+        table_width = self.table.width() if self.table.isVisible() else 0
+        if table_width <= 1:
+            return
+        compact = table_width < 520
+        changed = compact != getattr(self, "_compact_time_columns", False)
+        self._compact_time_columns = compact
+        if compact:
+            self.table.setColumnWidth(0, 140 if self._multitrack else 145)
+            self.table.setColumnWidth(1, 72 if self._multitrack else 76)
+            self.table.setColumnWidth(2, 36 if self._multitrack else 40)
+        else:
+            self.table.setColumnWidth(0, 215 if self._multitrack else 225)
+            self.table.setColumnWidth(1, 68 if self._multitrack else 72)
+            self.table.setColumnWidth(2, 38 if self._multitrack else 42)
+        if changed:
+            self._syncing = True
+            try:
+                for row, seg in enumerate(self.segments):
+                    item = self.table.item(row, 0)
+                    if item is not None:
+                        item.setText(self._time_display(seg))
+            finally:
+                self._syncing = False
+            self._fit_all_rows()
 
     def _reference_text_for(self, seg: ASRDataSeg) -> str:
         """在参考轨里找与主轨这句话时间重叠的文本。"""
@@ -4528,9 +4686,7 @@ class SubtitleInspectorPage(QWidget):
         )
 
     def _set_row(self, row: int, seg: ASRDataSeg):
-        time_item = QTableWidgetItem(
-            f"{_format_ms(seg.start_time)} ~ {_format_ms(seg.end_time)}"
-        )
+        time_item = QTableWidgetItem(self._time_display(seg))
         time_item.setFlags(
             Qt.ItemIsEditable | Qt.ItemIsEnabled | Qt.ItemIsSelectable
         )
@@ -4591,6 +4747,14 @@ class SubtitleInspectorPage(QWidget):
         first_h = _text_height(
             self.segments[row].text or "", self.table.columnWidth(3)
         )
+        if getattr(self, "_compact_time_columns", False):
+            first_h = max(
+                first_h,
+                _text_height(
+                    self._time_display(self.segments[row]),
+                    self.table.columnWidth(0),
+                ),
+            )
         second_h = 0
         if self._multitrack:
             second_h = _text_height(
@@ -6109,7 +6273,9 @@ class SubtitleInspectorPage(QWidget):
         elif column == 4 and self._multitrack and self._multitrack_mode == 0:
             seg.translated_text = item.text().strip()
         elif column == 0:
-            parts = re.split(r"\s*[~～]\s*", item.text().strip())
+            parts = re.split(
+                r"\s*[~～]\s*", item.text().strip().replace("\n", " ")
+            )
             if len(parts) != 2:
                 parts = re.split(r"\s+-\s+", item.text().strip())
             parsed = (
@@ -6198,9 +6364,7 @@ class SubtitleInspectorPage(QWidget):
     def _refresh_row_meta(self, row: int):
         seg = self.segments[row]
         self._syncing = True
-        self.table.item(row, 0).setText(
-            f"{_format_ms(seg.start_time)} ~ {_format_ms(seg.end_time)}"
-        )
+        self.table.item(row, 0).setText(self._time_display(seg))
         self.table.item(row, 1).setText(
             f"{max(0, seg.end_time - seg.start_time) / 1000:.2f}s"
         )
@@ -7621,7 +7785,7 @@ class SubtitleInspectorPage(QWidget):
         if not self.subtitle_path:
             # 本来没有可编辑的原文件，只能把新文件当作当前文件
             self.subtitle_path = path
-            self.path_label.setText(path)
+            self._update_path_label()
             self._dirty = False
             self._update_title()
             InfoBar.success(
@@ -7665,7 +7829,7 @@ class SubtitleInspectorPage(QWidget):
             if not path:
                 return
             self.subtitle_path = path
-            self.path_label.setText(path)
+            self._update_path_label()
         try:
             self.asr_data.segments = self.segments
             self.asr_data.save(
@@ -8018,6 +8182,16 @@ class SubtitleInspectorPage(QWidget):
                 event.accept()
                 return
         super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_path_label()
+        if hasattr(self, "_fit_rows_timer"):
+            self._fit_rows_timer.start()
+
+    def _on_resize_fit_rows(self):
+        self._apply_compact_columns()
+        self._fit_all_rows()
 
     def showEvent(self, event):
         super().showEvent(event)
