@@ -96,6 +96,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     LineEdit,
+    MessageBox,
     MessageBoxBase,
     PlainTextEdit,
     PrimaryPushButton,
@@ -109,6 +110,7 @@ from qfluentwidgets import (
 from qfluentwidgets import ListWidget as _FluentListWidget
 
 from videocaptioner.config import CACHE_PATH
+from videocaptioner.ui.components.inspector_review import InspectorDraft, issue_rows
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import SubtitleLayoutEnum
 from videocaptioner.core.subtitle.subtitle_extractor import ffmpeg_path
@@ -562,6 +564,17 @@ class HeaderBar(QWidget):
             if path is not None:
                 _, path_hh = self._measure(path)
                 path_ww = max(0, int(round(left + avail - path_x)))
+                # 工具组放不下时，将保存、另存为和全屏作为一组靠标题行右侧。
+                if buttons_w > avail and len(buttons) >= 3:
+                    actions = buttons[-3:]
+                    reserved = sum(ww + h for _, ww, _ in actions)
+                    if reserved <= path_ww:
+                        buttons = buttons[:-3]
+                        path_ww -= reserved
+                        x = path_x + path_ww + h
+                        for widget, ww, hh in actions:
+                            placements.append((widget, x, top + (line_h - hh) // 2, ww, hh))
+                            x += ww + h
                 line_h = max(line_h, path_hh)
             x = left
             for widget, ww, hh in lead:
@@ -3499,6 +3512,7 @@ class FullscreenInspectorDialog(QDialog):
         top = QHBoxLayout()
         top.setContentsMargins(16, 8, 16, 8)
         title = QLabel(self.tr("波形对照字幕"), self)
+        self.loop_title = title
         title.setStyleSheet("color: white; font-size: 16px; font-weight: 600;")
         top.addWidget(title)
         self.zoom_label = QLabel(self.tr("缩放 1.0×"), self)
@@ -3868,6 +3882,17 @@ class SubtitleInspectorPage(QWidget):
         self._initial_state: Optional[str] = None
         self._syncing = False
         self._dirty = False
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.timeout.connect(self._write_draft)
+        self._draft_due = None
+        self._draft = InspectorDraft(self.subtitle_path, self.video_path)
+        self._draft_pending = True
+        self._loop_row = None
+        self._loop_until = 0
+        self._issue_timer = QTimer(self)
+        self._issue_timer.setSingleShot(True)
+        self._issue_timer.timeout.connect(self._refresh_issues)
         self._last_user_edit_time = 0.0
         self._history: List[str] = []
         self._last_history_time = 0.0
@@ -3953,6 +3978,25 @@ class SubtitleInspectorPage(QWidget):
 
         self.setObjectName("SubtitleInspectorPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
+        from qfluentwidgets import qconfig
+        self._apply_page_theme()
+        qconfig.themeChangedFinished.connect(self._apply_page_theme)
+
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self._load_data()
+        self._capture_initial_state()
+        self._setup_video()
+        self._start_waveform()
+        if self.video_path:
+            # 首次进入直接居中到播放头，不要从最左侧滑入
+            self.waveform.set_position(self._resume_position_ms)
+            if self._resume_position_ms > 0:
+                # 等播放器初始化完成后再恢复画面和播放头
+                QTimer.singleShot(900, self._restore_resume_position)
+        self._update_empty_state()
+
+    def _apply_page_theme(self):
         from qfluentwidgets import isDarkTheme
 
         dark = isDarkTheme()
@@ -3968,19 +4012,18 @@ class SubtitleInspectorPage(QWidget):
             f"SubtitleInspectorPage{{background:{background};}}"
         )
 
-        self.setAcceptDrops(True)
-        self._build_ui()
-        self._load_data()
-        self._capture_initial_state()
-        self._setup_video()
-        self._start_waveform()
-        if self.video_path:
-            # 首次进入直接居中到播放头，不要从最左侧滑入
-            self.waveform.set_position(self._resume_position_ms)
-            if self._resume_position_ms > 0:
-                # 等播放器初始化完成后再恢复画面和播放头
-                QTimer.singleShot(900, self._restore_resume_position)
-        self._update_empty_state()
+        if not hasattr(self, "video_holder"):
+            return
+        for label in (self.path_label, self.reference_label, self.video_placeholder):
+            label.setStyleSheet(f"color: {self._dim_text};")
+        for label in (self.hint_label, self.multitrack_hint):
+            label.setStyleSheet(f"color: {self._dimmer_text};")
+        self.empty_label.setStyleSheet(
+            f"color:{self._dim_text};background:transparent;font-size:15px;"
+        )
+        self.video_holder.setStyleSheet(f"background-color:{background};border:none;border-radius:0;")
+        if self.video is not None:
+            self.video.videoWidget.setStyleSheet(f"background:{background};border:none;outline:none;")
 
     def _resume_key(self) -> str:
         raw = f"{self.video_path or ''}|{self.subtitle_path or ''}"
@@ -4137,8 +4180,18 @@ class SubtitleInspectorPage(QWidget):
         event.acceptProposedAction()
 
     def load_subtitle(self, path: str):
+        self._finish_table_edit()
+        self._flush_draft()
+        if self._draft_due is not None:
+            return
+        data = self._read_subtitle(str(path))
         self.subtitle_path = str(path)
-        self.asr_data = self._read_subtitle(self.subtitle_path)
+        self.asr_data = data
+        self._draft = InspectorDraft(self.subtitle_path, self.video_path)
+        self._draft_pending = True
+        self._last_history_time = 0
+        self.title.setToolTip("")
+        self.issue_filter.setCurrentIndex(0)
         self.segments = self.asr_data.segments
         self.current_row = 0
         self._selected_rows = []
@@ -4151,6 +4204,7 @@ class SubtitleInspectorPage(QWidget):
             self.select_row(0, seek=False)
         # 导入新字幕也从素材第一帧开始，不要沿用之前的播放位置
         self.seek_to(0)
+        self._offer_draft()
         self._update_title()
         self._update_empty_state()
         if self._derived_from_words:
@@ -4188,7 +4242,12 @@ class SubtitleInspectorPage(QWidget):
                     widget.deleteLater()
             old_layout.deleteLater()
         self.video_placeholder.show()
+        self._stop_loop()
         self.video_path = path if Path(path).is_file() else None
+        if not self.subtitle_path and not self._dirty:
+            self._draft = InspectorDraft(None, self.video_path)
+            self._draft_pending = True
+            QTimer.singleShot(0, self._offer_draft)
         self._video_primed = False
         self._play_state = False
         self.fps = get_video_fps(self.video_path) if self.video_path else 25.0
@@ -4228,6 +4287,7 @@ class SubtitleInspectorPage(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         root = QVBoxLayout(self)
+        self._review_layout = root
         root.setContentsMargins(24, 16, 24, 16)
         root.setSpacing(10)
 
@@ -4488,7 +4548,20 @@ class SubtitleInspectorPage(QWidget):
         table_layout = QVBoxLayout(self.table_pane)
         table_layout.setContentsMargins(0, 0, 0, 0)
         table_layout.setSpacing(6)
-        table_layout.addWidget(BodyLabel(self.tr("字幕列表"), self.table_pane))
+        heading = QHBoxLayout()
+        self.table_title = BodyLabel(self.tr("字幕列表"), self.table_pane)
+        self.table_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        heading.addWidget(self.table_title, 1)
+        self.issue_filter = ComboBox(self.table_pane)
+        self.issue_filter.setFixedWidth(150)
+        self.issue_names = [self.tr("全部"), self.tr("重叠"), self.tr("超长"),
+                            self.tr("空字幕"), self.tr("时长异常")]
+        self.issue_filter.addItems(self.issue_names)
+        self.issue_filter.setToolTip(self.tr("查找替换仅作用于筛选结果，保存仍包含全部字幕。时长异常：少于 0.3 秒或超过 10 秒。"))
+        self.issue_filter.currentIndexChanged.connect(self._refresh_issues)
+        heading.addWidget(self.issue_filter)
+        heading.setContentsMargins(0, 0, 6, 0)
+        table_layout.addLayout(heading)
         self.table = InspectorTable(self, self.table_pane)
         self.table.setItemDelegate(UnifiedTableItemDelegate(self.table))
         self.table.setBorderVisible(False)
@@ -4526,7 +4599,9 @@ class SubtitleInspectorPage(QWidget):
         video_layout = QVBoxLayout(self.video_pane)
         video_layout.setContentsMargins(0, 0, 0, 0)
         video_layout.setSpacing(6)
-        video_layout.addWidget(BodyLabel(self.tr("视频预览"), self.video_pane))
+        preview_title = BodyLabel(self.tr("视频预览"), self.video_pane)
+        preview_title.setFixedHeight(self.issue_filter.sizeHint().height())
+        video_layout.addWidget(preview_title)
         self.video_holder = QWidget(self.video_pane)
         self.video_holder.setMinimumWidth(160)
         self.video_holder.setAttribute(Qt.WA_StyledBackground, True)
@@ -4662,6 +4737,10 @@ class SubtitleInspectorPage(QWidget):
         self.zoom_in_button.clicked.connect(lambda: self._zoom_waveform(0.625))
         bottom.addWidget(self.zoom_in_button)
 
+        self.loop_stop = PushButton(self.tr("停止循环"), self)
+        self.loop_stop.clicked.connect(self._stop_loop)
+        bottom.addWidget(self.loop_stop)
+        self.loop_stop.hide()
         self.hint_label = CaptionLabel(
             self.tr("空格播放 · ←/→ 逐帧 · Del 删除"),
             self,
@@ -4875,6 +4954,7 @@ class SubtitleInspectorPage(QWidget):
         )
         self._syncing = False
         self._update_overlong()
+        self._refresh_issues()
         if self.segments:
             self.select_row(0, seek=False)
         self._update_title()
@@ -5162,6 +5242,8 @@ class SubtitleInspectorPage(QWidget):
                 self._on_playbar_clicked
             )
             # 拖播放条也要像拖播放头一样出声，并且画面跟着 PCM 位置走
+            self.video.playBar.skipBackButton.clicked.connect(self._stop_loop)
+            self.video.playBar.skipForwardButton.clicked.connect(self._stop_loop)
             slider = self.video.playBar.progressSlider
             slider.sliderPressed.connect(
                 lambda: self._on_scrub_started(
@@ -5289,6 +5371,19 @@ class SubtitleInspectorPage(QWidget):
             return
         width = max(1, self.video_holder.width())
         height = max(1, self.video_holder.height())
+        bar = self.video.playBar
+        compact = width < 340
+        if compact != getattr(bar, "_compact_controls", False):
+            bar._compact_controls = compact
+            target = bar.timeLayout if compact else bar.rightButtonLayout
+            target.insertWidget(1 if compact else 0, bar.fpsLabel, 0, Qt.AlignCenter)
+            for layout in (bar.buttonLayout, bar.centerButtonLayout, bar.rightButtonLayout):
+                layout.setSpacing(1 if compact else -1)
+            bar.fpsLabel.setFixedHeight(16 if compact else 28)
+        bar.skipBackButton.setVisible(width >= 246)
+        bar.skipForwardButton.setVisible(width >= 246)
+        bar.setFixedHeight(84 if height < 230 else 102)
+        bar.vBoxLayout.setSpacing(2 if height < 230 else 6)
         self.video.setGeometry(0, 0, width, height)
         self.video.set_fill_mode(
             True, getattr(self, "_video_aspect", None) or (16 / 9)
@@ -5386,6 +5481,8 @@ class SubtitleInspectorPage(QWidget):
         self._vlc_time = now
 
     def _on_reverse_toggled(self, enabled: bool):
+        if enabled:
+            self._stop_loop()
         if self.video is None:
             return
         if not enabled:
@@ -5521,6 +5618,11 @@ class SubtitleInspectorPage(QWidget):
         duration = self.waveform._duration_ms
         reverse = bool(getattr(player, "isReverse", lambda: False)())
         playing = bool(player.isPlaying())
+        if self._loop_row is not None and position >= self._loop_until:
+            self.seek_to(self.segments[self._loop_row].start_time)
+            if not playing:
+                self._set_vlc_paused(False)
+            return
         finished = False
         if duration > 0:
             if reverse:
@@ -5565,6 +5667,10 @@ class SubtitleInspectorPage(QWidget):
         """当前时间对应的字幕；利用上次下标做增量查找，O(1) 摊还。"""
         segments = self.segments
         total = len(segments)
+        if self._loop_row is not None:
+            seg = segments[self._loop_row]
+            if seg.start_time <= position_ms < self._loop_until:
+                return seg, self._loop_row
         if total == 0:
             self._play_seg_index = -1
             return None, -1
@@ -5596,7 +5702,7 @@ class SubtitleInspectorPage(QWidget):
             # 播放头进入哪一句，字幕列表、文稿视图和波形就同步高亮/跟随。
             # 这一步不能依赖预览浮层是否存在或可用，否则没有浮层时列表不会动。
             if (
-                current_index != self.current_row
+                (current_index != self.current_row and not self.table.isRowHidden(current_index))
                 or current_index != self.waveform._current_index
             ):
                 self._follow_playback(current_index)
@@ -5637,6 +5743,9 @@ class SubtitleInspectorPage(QWidget):
         ):
             # 正在改字时不要抢走编辑框/滚动位置；只是把光标留在输入框里、
             # 并没有输入时仍要跟随播放，不能因此卡住整个列表联动。
+            return
+        if self.table.isRowHidden(row):
+            self.waveform.set_current_index(row)
             return
         self.current_row = row
         if len(self._selected_rows) > 1:
@@ -5769,6 +5878,7 @@ class SubtitleInspectorPage(QWidget):
             self.subtitle_overlay.move(x, y)
 
     def seek_to(self, position_ms: int):
+        self._check_loop_seek(position_ms)
         if self._reverse_playing:
             self._stop_reverse_playback(seek=False)
         position_ms = max(0, int(position_ms))
@@ -6140,6 +6250,7 @@ class SubtitleInspectorPage(QWidget):
             self._set_vlc_paused(True)
 
     def _on_scrub_moved(self, position_ms: int):
+        self._check_loop_seek(position_ms)
         if self.video is None:
             return
         if not self._scrubbing:
@@ -6306,6 +6417,14 @@ class SubtitleInspectorPage(QWidget):
             self._clear_selection()
             return
         primary = primary if primary in rows else rows[0]
+        if self._loop_row is not None and primary != self._loop_row:
+            self._stop_loop()
+        if self.issue_filter.currentIndex() > 0 and any(self.table.isRowHidden(row) for row in rows):
+            rows = [row for row in rows if not self.table.isRowHidden(row)]
+            if not rows:
+                self._clear_selection()
+                return
+            primary = primary if primary in rows else rows[0]
         self._syncing = True
         model = self.table.model()
         selection = self.table.selectionModel()
@@ -6477,7 +6596,8 @@ class SubtitleInspectorPage(QWidget):
         if self._syncing:
             return
         rows = sorted(
-            {i.row() for i in self.table.selectionModel().selectedRows()}
+            {i.row() for i in self.table.selectionModel().selectedRows()
+             if not self.table.isRowHidden(i.row())}
         )
         if not rows:
             if self._selected_rows:
@@ -6555,7 +6675,7 @@ class SubtitleInspectorPage(QWidget):
             if not block.isValid():
                 continue
             text = block.text().replace("\n", " ").strip()
-            if text != (seg.text or "").strip():
+            if text != (seg.text or "").replace("\n", " ").strip():
                 seg.text = text
                 item = self.table.item(row, 3)
                 if item is not None:
@@ -6787,6 +6907,29 @@ class SubtitleInspectorPage(QWidget):
         else:
             self.overlong_label.setText("")
 
+    def _refresh_issues(self):
+        self._issue_timer.stop()
+        groups = issue_rows(self.segments, self.line_limit)
+        counts = [len(self.segments)] + [len(rows) for rows in groups]
+        for i, count in enumerate(counts):
+            self.issue_filter.setItemText(i, f"{self.issue_names[i]} ({count})")
+        mode = self.issue_filter.currentIndex()
+        visible = groups[mode - 1] if mode > 0 else None
+        if visible is None and not self.table.verticalHeader().hiddenSectionCount():
+            return
+        self._follow_scroll_timer.stop()
+        old_syncing = self._syncing
+        self._syncing = True
+        try:
+            for row in range(self.table.rowCount()):
+                hide = visible is not None and row not in visible
+                if self.table.isRowHidden(row) != hide:
+                    self.table.setRowHidden(row, hide)
+            if any(self.table.isRowHidden(row) for row in self._selected_rows):
+                self._clear_selection()
+        finally:
+            self._syncing = old_syncing
+
     def check_banned_words(self):
         """检查 YouTube / TikTok 违禁与风险词，并高亮命中的字幕行。"""
         if not self.segments:
@@ -6921,6 +7064,8 @@ class SubtitleInspectorPage(QWidget):
         focused.clearFocus()
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is getattr(self, "table_pane", None):
+            self.table_title.setVisible(event.size().width() >= 226)
         if event.type() == QEvent.MouseButtonPress:
             try:
                 # 应用级事件过滤器在 Windows 上会先收到 QWindow 级别的鼠标事件；
@@ -7013,6 +7158,8 @@ class SubtitleInspectorPage(QWidget):
         if not (0 <= index < len(self.segments)):
             return
         # 右键点在多选范围内就保留多选，否则只选中这一条
+        if self.table.isRowHidden(index):
+            self.issue_filter.setCurrentIndex(0)
         if index not in self._selected_rows:
             self._set_selection([index], index, seek=False)
         target_rows = (
@@ -7035,6 +7182,10 @@ class SubtitleInspectorPage(QWidget):
             return action
 
         play_action = add(self.tr("播放本句"), FIF.PLAY)
+        looping = self._loop_row == index
+        loop_action = add(self.tr("停止循环") if looping else self.tr("单句循环"))
+        loop_action.setEnabled(self.video is not None)
+        loop_action.triggered.connect(self._stop_loop if looping else lambda: self._start_loop(index))
         menu.addSeparator()
         above_action = add(self.tr("向上插入空字幕"), FIF.ADD)
         below_action = add(self.tr("向下插入空字幕"), FIF.ADD)
@@ -7155,12 +7306,51 @@ class SubtitleInspectorPage(QWidget):
                 self._update_overlong()
                 self._schedule_preview_ass()
 
+    def _update_loop_status(self):
+        looping = self._loop_row is not None
+        self.loop_stop.setVisible(looping)
+        if looping:
+            self.loop_stop.setText(self.tr("停止循环 · 第 {0} 条").format(self._loop_row + 1))
+        if self._fullscreen_dialog is not None:
+            title = self.tr("波形对照字幕")
+            if looping:
+                title += self.tr(" · 第 {0} 条循环中").format(self._loop_row + 1)
+            self._fullscreen_dialog.loop_title.setText(title)
+
+    def _stop_loop(self):
+        if self._loop_row is not None:
+            self._loop_row = None
+            self._update_loop_status()
+
+    def _start_loop(self, row):
+        if self.video is None or not 0 <= row < len(self.segments):
+            return
+        seg = self.segments[row]
+        end = min(seg.end_time, self.waveform._duration_ms or seg.end_time)
+        if end <= max(0, seg.start_time):
+            InfoBar.warning(self.tr("无法循环"), self.tr("这一句没有可播放的时间区间"), parent=self)
+            return
+        self.video.playBar.reverseButton.setChecked(False)
+        self.select_row(row, seek=False)
+        self._loop_row = row
+        self._loop_until = end
+        self._update_loop_status()
+        self.seek_to(seg.start_time)
+        self._set_vlc_paused(False)
+        self._play_state = True
+
+    def _check_loop_seek(self, position):
+        row = self._loop_row
+        if row is not None and not self.segments[row].start_time <= position < self._loop_until:
+            self._stop_loop()
+
     def play_row(self, row: int):
+        self._stop_loop()
         if not (0 <= row < len(self.segments)):
             return
         seg = self.segments[row]
         if self.video is not None:
-            self.video.vlc_player.setPosition(seg.start_time)
+            self.seek_to(seg.start_time)
             self._set_vlc_paused(False)
             self._play_state = True
         else:
@@ -7333,6 +7523,7 @@ class SubtitleInspectorPage(QWidget):
         self.delete_rows(rows)
 
     def _rebuild_all(self):
+        self._stop_loop()
         self.asr_data.segments = self.segments
         self._syncing = True
         self.table.setRowCount(0)
@@ -7355,6 +7546,7 @@ class SubtitleInspectorPage(QWidget):
         self.waveform.set_selected_indices(self._selected_rows)
         self.waveform.set_current_index(self.current_row)
         self._update_overlong()
+        self._refresh_issues()
         self._update_empty_state()
         self._update_multitrack_lines()
         self._schedule_preview_ass()
@@ -7381,6 +7573,8 @@ class SubtitleInspectorPage(QWidget):
         for i in range(1, total + 1):
             row = (start + step * i) % total
             seg = self.segments[row]
+            if self.table.isRowHidden(row):
+                continue
             if pattern.search(seg.text or "") or pattern.search(seg.translated_text or ""):
                 self.select_row(row)
                 return
@@ -7403,6 +7597,8 @@ class SubtitleInspectorPage(QWidget):
         replacement = self.replace_edit.text()
         count = 0
         for row in rows:
+            if self.table.isRowHidden(row):
+                continue
             seg = self.segments[row]
             for field in ("text", "translated_text"):
                 text = getattr(seg, field) or ""
@@ -7442,25 +7638,97 @@ class SubtitleInspectorPage(QWidget):
     # ------------------------------------------------------------------ 保存
     def _mark_dirty(self):
         self._dirty = True
+        self.title.setToolTip(self.tr("正在等待自动保存草稿"))
+        self._stop_loop()
+        self._issue_timer.start(160)
+        if self._draft_due is None:
+            self._draft_due = time.monotonic() + 10
+        remaining = int((self._draft_due - time.monotonic()) * 1000)
+        self._draft_timer.start(max(0, min(2000, remaining)))
         self._update_title()
+
+    def _flush_draft(self):
+        if self._debounce.isActive():
+            self._debounce.stop()
+            self._apply_script_edits()
+        if self._draft_due is not None:
+            self._write_draft()
+
+    def _write_draft(self):
+        self._draft_timer.stop()
+        if not self._dirty:
+            return
+        try:
+            self._draft.write(self._state_rows())
+        except OSError as exc:
+            InfoBar.warning(self.tr("无法保存草稿"), str(exc), parent=self)
+            return
+        self._draft_due = None
+        self.title.setToolTip(self.tr("已保存本地草稿，原字幕尚未修改"))
+
+    def _clear_draft(self):
+        self._draft_timer.stop()
+        self._draft_due = None
+        self.title.setToolTip("")
+        try:
+            self._draft.clear()
+        except OSError as exc:
+            InfoBar.warning(self.tr("未能清除旧草稿"), str(exc), parent=self)
+        self._draft = InspectorDraft(self.subtitle_path, self.video_path)
+
+    def _offer_draft(self):
+        if not self._draft_pending or not self.isVisible() or self._dirty:
+            return
+        self._draft_pending = False
+        try:
+            draft = self._draft.read()
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            InfoBar.warning(self.tr("无法读取本地草稿"), str(exc), parent=self)
+            return
+        if draft is None:
+            return
+        base, rows = draft
+        label = Path(self.subtitle_path or self.video_path or self.tr("未命名字幕")).name
+        detail = self.tr("{0} 有一份未保存的草稿（{1} 条）。恢复只会载入编辑器，不会改写原文件。").format(label, len(rows))
+        if base != self._draft.base:
+            detail += self.tr("\n原字幕已发生变化，建议恢复后另存为新文件。")
+        dialog = MessageBox(self.tr("恢复字幕草稿？"), detail, self.window())
+        dialog.yesButton.setText(self.tr("恢复草稿"))
+        dialog.cancelButton.setText(self.tr("放弃草稿"))
+        dialog.cancelButton.clicked.connect(self._clear_draft)
+        if not dialog.exec():
+            return
+        self._snapshot()
+        self._draft.base = base
+        self.segments = rows
+        self.current_row = 0
+        self._selected_rows = []
+        self._rebuild_all()
+        if rows:
+            self.select_row(0, seek=False)
+        self._mark_dirty()
+
+    def _confirm_overwrite(self, target):
+        if not self._draft.source or Path(target).resolve() != self._draft.source.resolve():
+            return True
+        if self._draft.fingerprint() == self._draft.base:
+            return True
+        dialog = MessageBox(self.tr("原字幕已发生变化"),
+                            self.tr("继续保存将覆盖外部修改。可取消后另存为新文件。"), self.window())
+        dialog.yesButton.setText(self.tr("仍然覆盖"))
+        dialog.cancelButton.setText(self.tr("取消"))
+        return bool(dialog.exec())
 
     def _update_title(self):
         mark = " *" if self._dirty else ""
         self.title.setText(self.tr("精准检查字幕") + mark)
 
+    def _state_rows(self):
+        return [[seg.text, seg.translated_text, seg.start_time, seg.end_time]
+                for seg in self.segments]
+
     def _state_json(self) -> str:
-        return json.dumps(
-            [
-                [
-                    seg.text,
-                    seg.translated_text,
-                    seg.start_time,
-                    seg.end_time,
-                ]
-                for seg in self.segments
-            ],
-            ensure_ascii=False,
-        )
+        return json.dumps(self._state_rows(), ensure_ascii=False)
 
     def _capture_initial_state(self):
         self._initial_state = self._state_json()
@@ -8078,7 +8346,8 @@ class SubtitleInspectorPage(QWidget):
 
     def save_subtitle_as(self):
         """另存为：复制一份到新位置，当前仍然编辑原文件。"""
-        self._apply_script_edits()
+        self._finish_table_edit()
+        self._flush_draft()
         start = "subtitle.srt"
         if self.subtitle_path:
             path = Path(self.subtitle_path)
@@ -8093,6 +8362,8 @@ class SubtitleInspectorPage(QWidget):
             return
         if not path.lower().endswith((".srt", ".ass")):
             path += ".srt"
+        if not self._confirm_overwrite(path):
+            return
         try:
             self.asr_data.segments = self.segments
             self.asr_data.save(path, layout=self.layout)
@@ -8109,6 +8380,7 @@ class SubtitleInspectorPage(QWidget):
             # 本来没有可编辑的原文件，只能把新文件当作当前文件
             self.subtitle_path = path
             self._update_path_label()
+            self._clear_draft()
             self._dirty = False
             self._update_title()
             InfoBar.success(
@@ -8121,6 +8393,7 @@ class SubtitleInspectorPage(QWidget):
             return
         if Path(path).resolve() == Path(self.subtitle_path).resolve():
             # 选的就是原文件，等同于正常保存
+            self._clear_draft()
             self._dirty = False
             self._update_title()
             InfoBar.success(
@@ -8141,8 +8414,10 @@ class SubtitleInspectorPage(QWidget):
         )
 
     def save_subtitle(self):
-        self._apply_script_edits()
-        if not self.subtitle_path:
+        self._finish_table_edit()
+        self._flush_draft()
+        path = self.subtitle_path
+        if not path:
             path, _ = QFileDialog.getSaveFileName(
                 self,
                 self.tr("保存字幕"),
@@ -8151,12 +8426,12 @@ class SubtitleInspectorPage(QWidget):
             )
             if not path:
                 return
-            self.subtitle_path = path
-            self._update_path_label()
+        if not self._confirm_overwrite(path):
+            return
         try:
             self.asr_data.segments = self.segments
             self.asr_data.save(
-                self.subtitle_path,
+                path,
                 layout=self.layout,
             )
         except Exception as e:
@@ -8168,6 +8443,9 @@ class SubtitleInspectorPage(QWidget):
                 position=InfoBarPosition.BOTTOM,
             )
             return
+        self.subtitle_path = path
+        self._update_path_label()
+        self._clear_draft()
         self._dirty = False
         self._update_title()
         InfoBar.success(
@@ -8184,18 +8462,7 @@ class SubtitleInspectorPage(QWidget):
         if now - self._last_history_time < 0.8 and self._history:
             return
         self._last_history_time = now
-        state = json.dumps(
-            [
-                [
-                    seg.text,
-                    seg.translated_text,
-                    seg.start_time,
-                    seg.end_time,
-                ]
-                for seg in self.segments
-            ],
-            ensure_ascii=False,
-        )
+        state = self._state_json()
         if not self._history or self._history[-1] != state:
             self._history.append(state)
             if len(self._history) > 50:
@@ -8242,6 +8509,7 @@ class SubtitleInspectorPage(QWidget):
         dialog.canvas.set_selected_indices(self._selected_rows)
         dialog.set_position(self.waveform._position_ms)
         self._fullscreen_dialog = dialog
+        self._update_loop_status()
         self._overlay_suppressed = True
         if hasattr(self, "subtitle_overlay") and self.subtitle_overlay is not None:
             self.subtitle_overlay.hide()
@@ -8258,6 +8526,7 @@ class SubtitleInspectorPage(QWidget):
         dialog.activateWindow()
 
     def _resume_overlay(self, *_):
+        self._fullscreen_dialog = None
         self._overlay_suppressed = False
         self._update_overlay(self.waveform._position_ms)
 
@@ -8412,6 +8681,8 @@ class SubtitleInspectorPage(QWidget):
 
     def confirm_leave(self) -> bool:
         """离开检查页前询问保存；返回 False 表示用户取消、不要离开。"""
+        self._finish_table_edit()
+        self._flush_draft()
         if not self._dirty:
             return True
         code = self._ask_save()
@@ -8419,20 +8690,19 @@ class SubtitleInspectorPage(QWidget):
             return False
         if code == 1:
             self.save_subtitle()
+            return not self._dirty
+        self._clear_draft()
         self._dirty = False
         return True
 
     def maybe_back(self):
-        if self._dirty:
-            code = self._ask_save()
-            if code == 0:
-                return
-            if code == 1:
-                self.save_subtitle()
-            self._dirty = False
-        self.backRequested.emit()
+        if self.confirm_leave():
+            self.backRequested.emit()
 
     def cleanup(self):
+        self._stop_loop()
+        self._finish_table_edit()
+        self._flush_draft()
         self._save_resume_position()
         try:
             if (
@@ -8508,6 +8778,16 @@ class SubtitleInspectorPage(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        compact = event.size().height() < 660
+        self._review_layout.setSpacing(3 if compact else 10)
+        margins = (12, 5, 12, 5) if compact else (24, 16, 24, 16)
+        self._review_layout.setContentsMargins(*margins)
+        self.waveform.setMinimumHeight(82 if compact else 120)
+        self.fixed_playhead_check.setText(self.tr("固定居中") if compact else self.tr("播放头固定居中"))
+        self.drag_preview_check.setText(self.tr("拖动预览") if compact else self.tr("拖动实时预览"))
+        self.hint_label.setVisible(not compact)
+        self.multitrack_hint.setVisible(not compact)
+        self.overlong_label.setVisible(not compact)
         self._update_path_label()
         if hasattr(self, "_fit_rows_timer"):
             self._fit_rows_timer.start()
@@ -8518,6 +8798,7 @@ class SubtitleInspectorPage(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        QTimer.singleShot(0, self._offer_draft)
         # 监听主窗口移动/缩放/最小化，让字幕窗零延迟跟随
         window = self.window()
         if window is not None and not self._win_filter_installed:
@@ -8560,6 +8841,8 @@ class SubtitleInspectorPage(QWidget):
             pass
 
     def hideEvent(self, event):
+        self._stop_loop()
+        self._flush_draft()
         if self._app_filter_installed:
             try:
                 QApplication.instance().removeEventFilter(self)

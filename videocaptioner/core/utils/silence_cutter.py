@@ -323,6 +323,32 @@ def detect_silence_gaps(
     return gaps
 
 
+def effective_silence_gaps(analysis: SilenceAnalysis, params: dict, preserved=()):
+    """在原时间轴上排除用户保留的停顿，供波形和后台剪辑共用。"""
+    gaps = detect_silence_gaps(
+        analysis,
+        noise_percent=float(params.get("noise_percent", 1.0)),
+        min_silence_ms=int(params.get("min_silence_ms", 1000)),
+        offset_in_ms=int(params.get("offset_in_ms", 0)),
+        offset_out_ms=int(params.get("offset_out_ms", 0)),
+    )
+    excluded = set(preserved)
+    return [gap for gap in gaps if gap not in excluded]
+
+
+def review_points(gaps: Sequence[Tuple[int, int]], keeps: Sequence[Tuple[int, int]]) -> List[int]:
+    """按源区间顺序映射到成片时间轴；首尾裁剪和过滤掉的极短片段也不能错位。"""
+    points = []
+    elapsed = index = 0
+    for start, _ in gaps:
+        while index < len(keeps) and keeps[index][1] <= start:
+            left, right = keeps[index]
+            elapsed += right - left
+            index += 1
+        points.append(elapsed)
+    return points
+
+
 def keep_segments(
     duration_ms: int, gaps: Sequence[Tuple[int, int]], min_len_ms: int = 20
 ) -> List[Tuple[int, int]]:
