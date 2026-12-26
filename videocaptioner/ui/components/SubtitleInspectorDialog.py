@@ -4376,6 +4376,7 @@ class SubtitleInspectorPage(QWidget):
         search_row = search_bar
         self.search_edit = LineEdit(self)
         self.search_edit.setPlaceholderText(self.tr("搜索字幕…"))
+        self.search_edit.setToolTip(self.tr("搜索和替换均包含原文与译文，不区分大小写"))
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(140)
         self.search_edit.returnPressed.connect(self.find_next)
@@ -7365,20 +7366,22 @@ class SubtitleInspectorPage(QWidget):
 
     # --------------------------------------------------------------- 搜索替换
     def find_next(self, backward: bool = False):
-        query = self.search_edit.text().strip()
+        if self._debounce.isActive():
+            self._debounce.stop()
+            self._apply_script_edits()
+        query = self.search_edit.text()
         if not query:
             return
         total = len(self.segments)
         if total == 0:
             return
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
         step = -1 if backward else 1
         start = self.current_row
         for i in range(1, total + 1):
             row = (start + step * i) % total
             seg = self.segments[row]
-            if query.lower() in (seg.text or "").lower() or query.lower() in (
-                seg.translated_text or ""
-            ).lower():
+            if pattern.search(seg.text or "") or pattern.search(seg.translated_text or ""):
                 self.select_row(row)
                 return
         InfoBar.info(
@@ -7389,44 +7392,45 @@ class SubtitleInspectorPage(QWidget):
             position=InfoBarPosition.BOTTOM,
         )
 
-    def replace_current(self):
+    def _replace_matches(self, rows, single=False):
         query = self.search_edit.text()
-        replacement = self.replace_edit.text()
-        if not query or not (0 <= self.current_row < len(self.segments)):
-            return
-        seg = self.segments[self.current_row]
-        if query not in (seg.text or ""):
-            self.find_next()
-            return
-        self._snapshot()
-        seg.text = (seg.text or "").replace(query, replacement, 1)
-        self._syncing = True
-        self.table.item(self.current_row, 3).setText(seg.text)
-        block = self.script_edit.document().findBlockByNumber(self.current_row)
-        if block.isValid():
-            cursor = self.script_edit.textCursor()
-            cursor.setPosition(block.position())
-            cursor.movePosition(cursor.EndOfBlock, cursor.KeepAnchor)
-            cursor.insertText(seg.text)
-        self._syncing = False
-        self._refresh_row_meta(self.current_row)
-        self._mark_dirty()
-        self.find_next()
-
-    def replace_all(self):
-        query = self.search_edit.text()
-        replacement = self.replace_edit.text()
         if not query:
-            return
-        self._snapshot()
+            return 0
+        if self._debounce.isActive():
+            self._debounce.stop()
+            self._apply_script_edits()
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        replacement = self.replace_edit.text()
         count = 0
-        for seg in self.segments:
-            if query in (seg.text or ""):
-                count += (seg.text or "").count(query)
-                seg.text = (seg.text or "").replace(query, replacement)
+        for row in rows:
+            seg = self.segments[row]
+            for field in ("text", "translated_text"):
+                text = getattr(seg, field) or ""
+                # 替换框是纯文本，保留反斜杠和类似 \1 的输入。
+                value, hits = pattern.subn(lambda _: replacement, text, count=int(single))
+                if not hits:
+                    continue
+                if not count:
+                    self._last_history_time = 0
+                    self._snapshot()
+                setattr(seg, field, value)
+                count += hits
+                if single:
+                    break
         if count:
             self._rebuild_all()
             self._mark_dirty()
+        return count
+
+    def replace_current(self):
+        if 0 <= self.current_row < len(self.segments):
+            self._replace_matches([self.current_row], single=True)
+            self.find_next()
+
+    def replace_all(self):
+        if not self.search_edit.text():
+            return
+        count = self._replace_matches(range(len(self.segments)))
         InfoBar.success(
             self.tr("替换完成"),
             self.tr("共替换 {0} 处").format(count),

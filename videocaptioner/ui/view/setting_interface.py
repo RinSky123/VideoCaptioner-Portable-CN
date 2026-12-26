@@ -1,7 +1,8 @@
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtWidgets import QFileDialog, QLabel, QWidget
+from PyQt5.QtWidgets import QFileDialog, QWidget
 from qfluentwidgets import (
+    TitleLabel,
     ComboBoxSettingCard,
     CustomColorSettingCard,
     ExpandLayout,
@@ -80,7 +81,7 @@ class SettingInterface(ScrollArea):
         self.setWindowTitle(self.tr("设置"))
         self.scrollWidget = QWidget()
         self.expandLayout = ExpandLayout(self.scrollWidget)
-        self.settingLabel = QLabel(self.tr("设置"), self)
+        self.settingLabel = TitleLabel(self.tr("设置"), self)
 
         # 初始化所有设置组
         self.__initGroups()
@@ -676,7 +677,6 @@ class SettingInterface(ScrollArea):
             QLabel#settingLabel {
                 font: 33px 'Microsoft YaHei';
                 background-color: transparent;
-                color: white;
             }
         """
         )

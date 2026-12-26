@@ -1,7 +1,8 @@
 """「压制」板块：视频压制 + 视频压缩 两个页签。"""
 
 from PyQt5.QtWidgets import QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import SegmentedWidget
+from videocaptioner.ui.components.tool_layout import configure_tool_layout, fit_tool_header
+from qfluentwidgets import BodyLabel, SegmentedWidget, SubtitleLabel
 
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.view.compress_interface import CompressInterface
@@ -17,8 +18,10 @@ class CompressHubInterface(QWidget):
         self.setWindowTitle(self.tr("视频压制 / 视频压缩"))
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(8)
+        configure_tool_layout(layout)
+        self._tool_layout = layout
+        layout.addWidget(SubtitleLabel(self.tr("视频压制与压缩"), self))
+        layout.addWidget(BodyLabel(self.tr("压制可调整音轨、字幕和封装格式；压缩可通过重新编码减小视频体积。"), self))
 
         self.segmented = SegmentedWidget(self)
         self.segmented.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
@@ -28,6 +31,10 @@ class CompressHubInterface(QWidget):
         self.mux_page.setObjectName("muxPage")
         self.compress_page = CompressInterface(self)
         self.compress_page.setObjectName("compressPage")
+        for page in (self.mux_page, self.compress_page):
+            configure_tool_layout(page.layout(), embedded=True)
+            page.title_label.hide()
+            page.desc_label.hide()
 
         for key, text, page in (
             ("mux", self.tr("视频压制"), self.mux_page),
@@ -50,6 +57,13 @@ class CompressHubInterface(QWidget):
 
         layout.addWidget(self.segmented)
         layout.addWidget(self.stack, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        short = fit_tool_header(self._tool_layout, event.size())
+        self.mux_page._fit_video_tools(short, event.size().width())
+        for page in (self.mux_page, self.compress_page):
+            page.layout().setSpacing(3 if short else 8)
 
     def shutdown(self):
         for page in (self.mux_page, self.compress_page):

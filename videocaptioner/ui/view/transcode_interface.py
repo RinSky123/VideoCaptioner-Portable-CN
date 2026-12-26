@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from videocaptioner.ui.components.tool_layout import configure_tool_layout, fit_tool_header, ToolFileTable
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -1029,8 +1030,7 @@ class _RunThread(QThread):
         dst = unique_path(out_root / f"{stem}_去气口{ext}")
         self.progress.emit(20, f"正在导出音频：{dst.name}")
         shutil.copy2(preview_path, dst)
-        notes = []
-        saved = [(str(dst), notes)]
+        saved = [(str(dst), [])]
         sub_src = str(job.get("subtitle_file") or "")
         if sub_src:
             if not Path(sub_src).is_file():
@@ -1040,7 +1040,6 @@ class _RunThread(QThread):
             remap_subtitles_file(
                 sub_src, str(sub_dst), job.get("keeps") or []
             )
-            notes.append("已同步字幕：" + sub_dst.name)
             saved.append((str(sub_dst), []))
         self.progress.emit(100, "完成")
         return saved
@@ -1250,18 +1249,16 @@ class FileListWidget(QWidget):
         row.addWidget(self.add_btn)
         row.addWidget(self.remove_btn)
         row.addWidget(self.clear_btn)
+        self.count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.count_label, 1)
         layout.addLayout(row)
 
-        self.table = TableWidget(self)
+        self.table = ToolFileTable(self, self.tr("拖入文件，或点击上方「{0}」").format(label))
         self.table.setColumnCount(3)
         self.table.setHorizontalHeaderLabels(
             [self.tr("文件"), self.tr("大小"), self.tr("状态")]
         )
         self.table.setEditTriggers(TableWidget.NoEditTriggers)
-        self.table.setBorderVisible(True)
-        self.table.setBorderRadius(8)
-        self.table.verticalHeader().setDefaultSectionSize(34)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.Fixed)
@@ -1279,6 +1276,7 @@ class FileListWidget(QWidget):
         self.table.viewport().setAcceptDrops(False)
         self.table.itemSelectionChanged.connect(self._emit_selection)
         layout.addWidget(self.table, 1)
+        self._refresh()
 
     # ------------------------------------------------------------ 数据
     def add_files(self, paths):
@@ -1357,7 +1355,7 @@ class FileListWidget(QWidget):
             else self.tr("还没有选择文件")
         )
         self.clear_btn.setEnabled(bool(self.files))
-        self.remove_btn.setEnabled(bool(self.files))
+        self.remove_btn.setEnabled(bool(self.table.selectedIndexes()))
 
     def output_stem(self, src: str) -> str:
         """取用户编辑后的输出文件名（不含扩展名）。"""
@@ -1382,6 +1380,7 @@ class FileListWidget(QWidget):
     def _emit_selection(self) -> None:
         if self._refreshing:
             return
+        self.remove_btn.setEnabled(bool(self.table.selectedIndexes()))
         src = self.current_source()
         if src:
             self.selection_changed.emit(src)
@@ -1504,7 +1503,7 @@ class TranscodeInterface(QWidget):
         self._silence_results = {}
         self._silence_preview_files = []
         self._silence_running_action = ""
-        self._silence_subtitle_path = ""
+        self._silence_subtitles = {}
         self._silence_play_source = ""
         self._silence_play_duration = 0
         self._silence_play_syncing = False
@@ -1527,8 +1526,8 @@ class TranscodeInterface(QWidget):
         # 不再整页套滚动区：默认窗口下所有按钮、选项、文件列表和音轨表
         # 全部直接可见；窗口放大只让文件/轨道表格变高，多显示几行。
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 16, 30, 16)
-        layout.setSpacing(8)
+        configure_tool_layout(layout)
+        self._tool_layout = layout
 
         if self.video_only:
             title = SubtitleLabel(self.tr("视频压制"), self)
@@ -1613,13 +1612,13 @@ class TranscodeInterface(QWidget):
         self.progress = ProgressBar(self)
         self.progress.setValue(0)
         self.status_label = BodyLabel(self.tr("就绪"), self)
-        self.status_label.setMinimumWidth(260)
+        self.status_label.setFixedWidth(212)
         self.open_btn = PushButton(self.tr("打开输出目录"), self, FIF.FOLDER)
         self.open_btn.clicked.connect(self._open_output)
         self.cancel_btn = PushButton(self.tr("取消"), self, FIF.CANCEL)
         self.cancel_btn.clicked.connect(self._cancel)
         self.cancel_btn.setVisible(False)
-        self.start_btn = PushButton(self.tr("开始转码"), self, FIF.PLAY)
+        self.start_btn = PrimaryPushButton(self.tr("开始转码"), self, FIF.PLAY)
         self.start_btn.clicked.connect(self._start)
 
         action_row.addWidget(self.progress, 1)
@@ -1632,14 +1631,39 @@ class TranscodeInterface(QWidget):
         if self.video_only:
             self.segmented.hide()
             self.stack.setCurrentWidget(self.video_page)
-            self.start_btn.setText(self.tr("开始压制"))
-            self.start_btn.clicked.disconnect()
-            self.start_btn.clicked.connect(self._start)
+
+        for file_list in self._all_file_lists():
+            file_list.changed.connect(self._sync_start_button)
+        self._sync_start_button()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self.video_only and not self.silence_only:
+            short = fit_tool_header(self._tool_layout, event.size())
+            self._fit_video_tools(short, event.size().width())
+
+    def _fit_video_tools(self, short, width):
+        compact = width < 890
+        table = self.video_audio_table
+        table.horizontalHeader().setMinimumSectionSize(42 if compact else 50)
+        for column, pixels in ((0, 42), (1, 46), (3, 52), (4, 86)) if compact else ((0, 50), (1, 70), (3, 80), (4, 120)):
+            table.setColumnWidth(column, pixels)
+
+        self.video_page.layout().setSpacing(3 if short else 6)
+        self.video_files.table.setMinimumHeight(70 if short else 96)
+        for table in (self.video_audio_table, self.video_sub_table, self.extract_table):
+            table.setMinimumHeight(72 if short else 112)
+
+    def _sync_start_button(self):
+        mode = self._current_mode()
+        labels = {"subtitle": self.tr("开始转换"), "extract": self.tr("开始提取")}
+        default = self.tr("开始压制") if self.video_only else self.tr("开始转码")
+        self.start_btn.setText(labels.get(mode, default))
+        self.start_btn.setEnabled(bool(self._current_file_list().files) and self.worker is None)
 
     def _init_silence_only_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 16, 30, 16)
-        layout.setSpacing(8)
+        configure_tool_layout(layout)
 
         title = SubtitleLabel(self.tr("去气口"), self)
         desc = BodyLabel(
@@ -1677,7 +1701,7 @@ class TranscodeInterface(QWidget):
         self.progress = ProgressBar(self)
         self.progress.setValue(0)
         self.status_label = BodyLabel(self.tr("就绪"), self)
-        self.status_label.setMinimumWidth(260)
+        self.status_label.setFixedWidth(212)
         self.open_btn = PushButton(
             self.tr("打开输出目录"), self, FIF.FOLDER
         )
@@ -1690,6 +1714,8 @@ class TranscodeInterface(QWidget):
         action_row.addWidget(self.open_btn)
         action_row.addWidget(self.cancel_btn)
         layout.addLayout(action_row)
+
+        action_row.addWidget(self.silence_cut_btn)
 
         # 空格只负责播放/暂停，不触发任何已聚焦按钮或控件
         app = QApplication.instance()
@@ -2107,7 +2133,7 @@ class TranscodeInterface(QWidget):
         opts.setSpacing(8)
         opts.addWidget(BodyLabel(self.tr("目标格式"), page))
         self.subtitle_format = ComboBox(page)
-        self.subtitle_format.setMinimumWidth(190)
+        self.subtitle_format.setMinimumWidth(158)
         for label, ext in SUBTITLE_TARGETS:
             self.subtitle_format.addItem(label, userData=ext)
         self.subtitle_format.currentIndexChanged.connect(
@@ -2115,15 +2141,15 @@ class TranscodeInterface(QWidget):
         )
         opts.addWidget(self.subtitle_format)
 
-        opts.addSpacing(12)
+        opts.addSpacing(4)
         opts.addWidget(BodyLabel(self.tr("源编码"), page))
         self.subtitle_encoding = ComboBox(page)
-        self.subtitle_encoding.setMinimumWidth(150)
+        self.subtitle_encoding.setMinimumWidth(134)
         for label, value in SUBTITLE_ENCODINGS:
             self.subtitle_encoding.addItem(label, userData=value)
         opts.addWidget(self.subtitle_encoding)
 
-        opts.addSpacing(12)
+        opts.addSpacing(4)
         opts.addWidget(BodyLabel(self.tr("时间偏移"), page))
         self.subtitle_offset = CompactDoubleSpinBox(page)
         self.subtitle_offset.setMinimumWidth(120)
@@ -2245,7 +2271,7 @@ class TranscodeInterface(QWidget):
         self.silence_min.setSuffix(" ms")
         self.silence_min.setFixedWidth(106)
         self.silence_min.setToolTip(
-            self.tr("连续静音超过该时长才会被剪掉（默认 1000 ms）")
+            self.tr("连续静音达到该时长就会被剪掉（默认 1000 ms）")
         )
         row1.addWidget(self.silence_min)
         row1.addSpacing(8)
@@ -2289,6 +2315,7 @@ class TranscodeInterface(QWidget):
         self.silence_sub_label.setStyleSheet(
             "color: rgba(128,128,128,0.9);"
         )
+        self.silence_sub_btn.setEnabled(False)
         sub_name_row.addWidget(self.silence_sub_label)
         self.silence_sub_clear = ToolButton(FIF.CANCEL, page)
         self.silence_sub_clear.setToolTip(self.tr("取消字幕"))
@@ -2298,6 +2325,11 @@ class TranscodeInterface(QWidget):
         )
         sub_name_row.addWidget(self.silence_sub_clear)
         sub_box.addLayout(sub_name_row)
+        self._sub_name_row = sub_name_row
+        self._sub_box = sub_box
+        self._preset_row = preset_row
+        self._preset_hint = preset_hint
+        self._noise_row = row1
         row1.addLayout(sub_box)
         layout.addLayout(row1)
 
@@ -2336,15 +2368,16 @@ class TranscodeInterface(QWidget):
         row2.addWidget(self.silence_lock)
         row2.addSpacing(8)
 
-        row2.addWidget(BodyLabel(self.tr("音轨"), page))
+        self._track_title = BodyLabel(self.tr("音轨"), page)
+        row2.addWidget(self._track_title)
         self.silence_track = ComboBox(page)
         self.silence_track.addItem(self.tr("音轨 1"), userData=0)
-        self.silence_track.setMinimumWidth(148)
-        self.silence_track.setMaximumWidth(190)
+        self.silence_track.setFixedWidth(210)
         row2.addWidget(self.silence_track)
         row2.addSpacing(6)
 
-        row2.addWidget(BodyLabel(self.tr("声道"), page))
+        self._channel_title = BodyLabel(self.tr("声道"), page)
+        row2.addWidget(self._channel_title)
         self.silence_channel = ComboBox(page)
         self.silence_channel.addItem(self.tr("声道 1"), userData=0)
         self.silence_channel.setFixedWidth(88)
@@ -2519,7 +2552,6 @@ class TranscodeInterface(QWidget):
         self.silence_cut_btn.clicked.connect(
             lambda: self._start_silence("cut")
         )
-        row3.addWidget(self.silence_cut_btn)
         layout.addLayout(row3)
         self.silence_cut_btn.setEnabled(False)
 
@@ -2548,17 +2580,11 @@ class TranscodeInterface(QWidget):
         )
 
         hint = CaptionLabel(
-            self.tr(
-                "仅支持音频文件：添加音频（可选字幕一起切）→ 自动分析静音并预览切点 → "
-                "调整阈值/偏移后「开始切分」→ 在下方波形试听切分结果；"
-                "确认无误后点「导出音频」保存到输出目录，发现异常可点「返回原音频」调整参数重新切分。"
-                "波形支持滚轮缩放、拖动平移、双击复位。"
-            ),
-            page,
+            self.tr("滚轮缩放 · 拖动平移 · 双击复位。切分后可试听，确认后点击「导出音频」。"), page
         )
-        hint.setWordWrap(True)
         hint.setStyleSheet("color: rgba(128,128,128,0.9);")
         layout.addWidget(hint)
+        self._silence_hint = hint
         self.silence_page = page
         self.silence_player = QMediaPlayer(self)
         self.silence_player.setVolume(80)
@@ -2660,7 +2686,7 @@ class TranscodeInterface(QWidget):
             self.tr("已保存预设"),
             self.tr("参数预设「{0}」已保存").format(preset_name),
             duration=INFOBAR_DURATION_SUCCESS,
-            position=InfoBarPosition.BOTTOM,
+            position=InfoBarPosition.TOP,
             parent=self,
         )
 
@@ -2688,7 +2714,7 @@ class TranscodeInterface(QWidget):
             self.tr("已删除预设"),
             self.tr("参数预设「{0}」已删除").format(name),
             duration=INFOBAR_DURATION_SUCCESS,
-            position=InfoBarPosition.BOTTOM,
+            position=InfoBarPosition.TOP,
             parent=self,
         )
 
@@ -2762,26 +2788,30 @@ class TranscodeInterface(QWidget):
         )
         if not path:
             return
-        self._silence_subtitle_path = path
+        if not src:
+            return
+        self._silence_subtitles[src] = path
         self._update_silence_subtitle_ui()
 
     def _clear_silence_subtitle(self):
-        self._silence_subtitle_path = ""
+        self._silence_subtitles.pop(self._current_silence_source(), None)
         self._update_silence_subtitle_ui()
 
     def _update_silence_subtitle_ui(self):
         if not hasattr(self, "silence_sub_label"):
             return
-        path = self._silence_subtitle_path
+        src = self._current_silence_source()
+        self.silence_sub_btn.setEnabled(bool(src))
+        path = self._silence_subtitles.get(src, "")
         if path and Path(path).is_file():
             name = Path(path).name
-            display = name if len(name) <= 22 else name[:19] + "…"
+            display = self.silence_sub_label.fontMetrics().elidedText(name, Qt.ElideMiddle, 82 if self._compact else 134)
             self.silence_sub_label.setText(display)
             self.silence_sub_label.setToolTip(path)
             self.silence_sub_btn.setText(self.tr("更换字幕"))
             self.silence_sub_clear.setVisible(True)
         else:
-            self._silence_subtitle_path = ""
+            self._silence_subtitles.pop(src, None)
             self.silence_sub_label.setText(self.tr("未选择"))
             self.silence_sub_label.setToolTip("")
             self.silence_sub_btn.setText(self.tr("选择字幕"))
@@ -3238,6 +3268,9 @@ class TranscodeInterface(QWidget):
         self._schedule_silence_refresh(True)
 
     def _on_silence_files_changed(self):
+        for src in self._silence_subtitles.keys() - set(self.silence_files.files):
+            del self._silence_subtitles[src]
+        self._update_silence_subtitle_ui()
         self._leave_silence_result_view()
         self._silence_need_full = True
         self._silence_pending_full = False
@@ -3245,6 +3278,7 @@ class TranscodeInterface(QWidget):
         self._schedule_silence_refresh(True, immediate=True)
 
     def _on_silence_selection_changed(self, src: str):
+        self._update_silence_subtitle_ui()
         self._leave_silence_result_view()
         self._silence_need_full = True
         self._silence_pending_full = False
@@ -3434,6 +3468,7 @@ class TranscodeInterface(QWidget):
             idx = self.silence_track.findData(analysis.audio_track_index)
             self.silence_track.setCurrentIndex(idx if idx >= 0 else 0)
             self.silence_track.blockSignals(False)
+            self._fit_track_text()
 
             channel_count = 1
             for stream in streams:
@@ -3541,7 +3576,7 @@ class TranscodeInterface(QWidget):
             key = page.objectName().replace("transcode_", "")
             self.segmented.setCurrentItem(key)
             if hasattr(self, "start_btn"):
-                self.start_btn.setVisible(key != "silence")
+                self._sync_start_button()
             if key == "silence":
                 if hasattr(self, "status_label"):
                     self.status_label.setText(self.tr("就绪"))
@@ -4003,7 +4038,7 @@ class TranscodeInterface(QWidget):
                 InfoBar.warning(
                     self.tr("读取失败"), error or self.tr("未知错误"),
                     duration=INFOBAR_DURATION_WARNING,
-                    position=InfoBarPosition.BOTTOM, parent=self,
+                    position=InfoBarPosition.TOP, parent=self,
                 )
             return
 
@@ -4483,7 +4518,7 @@ class TranscodeInterface(QWidget):
                         "src": f,
                         "preview_path": result.get("output_path", ""),
                         "keeps": result.get("keeps", []),
-                        "subtitle_file": self._silence_subtitle_path,
+                        "subtitle_file": self._silence_subtitles.get(f, ""),
                         "out_stem": self.silence_files.output_stem(f),
                     })
                 if not jobs:
@@ -4596,8 +4631,6 @@ class TranscodeInterface(QWidget):
         cancelled = self.worker is not None and self.worker.token.cancelled
         action = getattr(self, "_silence_running_action", "")
         self._silence_running_action = ""
-        if hasattr(self, "start_btn"):
-            self.start_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         for widget in self._all_file_lists():
             widget.setEnabled(True)
@@ -4611,8 +4644,16 @@ class TranscodeInterface(QWidget):
             self.progress.setValue(100)
             if preview_only:
                 self.status_label.setText(
-                    self.tr("切分完成，可播放试听；确认后点击「导出音频」")
+                    self.tr("切分完成，试听后可导出音频")
                 )
+            elif action == "export_audio":
+                audio_count = sum(Path(f).suffix.lower() in AUDIO_EXTS for f in saved)
+                summary = self.tr("已导出 {0} 个音频、{1} 个字幕").format(
+                    audio_count, len(saved) - audio_count
+                )
+                self.status_label.setText(summary)
+                InfoBar.success(self.tr("处理完成"), summary, duration=2500,
+                                position=InfoBarPosition.TOP, parent=self)
             else:
                 first_name = Path(saved[0]).name
                 self.status_label.setText(
@@ -4627,7 +4668,7 @@ class TranscodeInterface(QWidget):
                     self.tr("处理完成"),
                     self.tr("已生成：") + "\n" + display_paths,
                     duration=8000,
-                    position=InfoBarPosition.BOTTOM,
+                    position=InfoBarPosition.TOP,
                     parent=self,
                 )
         elif cancelled:
@@ -4640,7 +4681,7 @@ class TranscodeInterface(QWidget):
                 self.tr("提示"),
                 "\n".join(dict.fromkeys(self._notes))[:500],
                 duration=6000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
 
@@ -4649,11 +4690,13 @@ class TranscodeInterface(QWidget):
                 self.tr("部分文件失败"),
                 "\n".join(errors[:5]),
                 duration=8000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         self.worker = None
-        if hasattr(self, "silence_page"):
+        if hasattr(self, "start_btn"):
+            self._sync_start_button()
+        if self.silence_page is not None:
             self.silence_page.setEnabled(True)
         self._update_silence_buttons()
 
@@ -4763,7 +4806,7 @@ class TranscodeInterface(QWidget):
         InfoBar.warning(
             self.tr("提示"), message,
             duration=INFOBAR_DURATION_WARNING,
-            position=InfoBarPosition.BOTTOM, parent=self,
+            position=InfoBarPosition.TOP, parent=self,
         )
 
     def _current_file_list(self) -> FileListWidget:
@@ -4774,6 +4817,7 @@ class TranscodeInterface(QWidget):
             ("audio", "audio_files"),
             ("image", "image_files"),
             ("extract", "extract_files"),
+            ("subtitle", "subtitle_files"),
             ("silence", "silence_files"),
         ):
             widget = getattr(self, name, None)
@@ -4842,3 +4886,60 @@ class SilenceInterface(TranscodeInterface):
 
     def __init__(self, parent=None):
         super().__init__(parent=parent, silence_only=True)
+        self._compact = False
+        self.silence_stats.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.silence_track.currentIndexChanged.connect(self._fit_track_text)
+        self.title_label.setToolTip(self.desc_label.text())
+        self.silence_preset_combo.setToolTip(self._preset_hint.text())
+        self.silence_cut_btn.setToolTip(self._silence_hint.text())
+
+    def hideEvent(self, event):
+        if self._silence_play_want_playing or self.silence_player.state() == QMediaPlayer.PlayingState:
+            self._toggle_silence_play()
+        super().hideEvent(event)
+
+    def _fit_track_text(self, *_):
+        combo = self.silence_track
+        if combo.currentIndex() >= 0:
+            label = combo.itemText(combo.currentIndex())
+            combo.setToolTip(label)
+            combo.setText(label.split(" · ")[0] if self._compact else combo.fontMetrics().elidedText(
+                label, Qt.ElideRight, combo.maximumWidth() - 46
+            ))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width, height = event.size().width(), event.size().height()
+        narrow = width < 880
+        short = height < 785
+        if narrow != self._compact:
+            self._compact = narrow
+            self._preset_hint.setVisible(not narrow)
+            old, new = self._noise_row, self._preset_row
+            if not narrow:
+                old, new = new, old
+            old.removeItem(self._sub_box)
+            new.addLayout(self._sub_box)
+            self._track_title.setVisible(not narrow)
+            self._channel_title.setVisible(not narrow)
+            self.silence_track.setFixedWidth(122 if narrow else 210)
+            self._fit_track_text()
+            for spin in (self.silence_offset_in, self.silence_offset_out):
+                spin.setFixedWidth(94 if narrow else 104)
+            if narrow:
+                self._sub_box.removeItem(self._sub_name_row)
+                self._noise_row.addLayout(self._sub_name_row)
+            else:
+                self._noise_row.removeItem(self._sub_name_row)
+                self._sub_box.addLayout(self._sub_name_row)
+            self._update_silence_subtitle_ui()
+        self.title_label.setVisible(height >= 680)
+        self.desc_label.setVisible(not narrow and height >= 680)
+        self._silence_hint.setVisible(not short and not narrow)
+        self.layout().setContentsMargins(12 if narrow else 30, 6 if short else 16,
+                                         12 if narrow else 30, 6 if short else 16)
+        self.layout().setSpacing(3 if short else 8)
+        self.silence_page.layout().setSpacing(3 if short else 8)
+        self.silence_files.table.setMinimumHeight(70 if short else 96)
+        self.silence_preview.setMinimumHeight(max(64, min(160, height - 480)) if short else 160)
+

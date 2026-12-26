@@ -10,7 +10,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from videocaptioner.ui.components.tool_layout import configure_tool_layout
 from qfluentwidgets import (
+    PrimaryPushButton,
     BodyLabel,
     ComboBox,
     InfoBar,
@@ -112,11 +114,7 @@ class AEDowngradeInterface(QWidget):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        if self.embedded:
-            layout.setContentsMargins(0, 4, 0, 0)
-        else:
-            layout.setContentsMargins(30, 20, 30, 20)
-        layout.setSpacing(10)
+        configure_tool_layout(layout, embedded=self.embedded)
 
         if not self.embedded:
             title = SubtitleLabel(self.tr("After Effects 工程降级"), self)
@@ -152,7 +150,7 @@ class AEDowngradeInterface(QWidget):
             self.tr("添加 .aep / .aepx 工程"), AE_EXTS, True, self
         )
         self.files.changed.connect(self._probe)
-        layout.addWidget(self.files)
+        layout.addWidget(self.files, 1)
 
         warning = BodyLabel(
             self.tr(
@@ -165,13 +163,12 @@ class AEDowngradeInterface(QWidget):
         warning.setStyleSheet("color: #d48a00; font-size: 12px;")
         warning.setWordWrap(True)
         layout.addWidget(warning)
-        layout.addStretch(1)
 
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
         out_row.addWidget(BodyLabel(self.tr("输出目录"), self))
         self.out_edit = LineEdit(self)
-        self.out_edit.setPlaceholderText(self.tr("留空表示输出到每个工程所在目录"))
+        self.out_edit.setPlaceholderText(self.tr("留空表示输出到每个源文件所在目录"))
         self.out_edit.setClearButtonEnabled(True)
         out_row.addWidget(self.out_edit, 1)
         out_btn = PushButton(self.tr("选择…"), self, FIF.FOLDER)
@@ -184,11 +181,13 @@ class AEDowngradeInterface(QWidget):
         self.progress = ProgressBar(self)
         self.progress.setValue(0)
         self.status_label = BodyLabel(self.tr("就绪"), self)
-        self.status_label.setMinimumWidth(260)
+        self.status_label.setFixedWidth(212)
         self.open_btn = PushButton(self.tr("打开输出目录"), self, FIF.FOLDER)
         self.open_btn.clicked.connect(self._open_output)
-        self.convert_btn = PushButton(self.tr("开始降级"), self, FIF.PLAY)
+        self.convert_btn = PrimaryPushButton(self.tr("开始降级"), self, FIF.PLAY)
         self.convert_btn.clicked.connect(self._start)
+        self.convert_btn.setEnabled(False)
+        self.files.changed.connect(lambda: self.convert_btn.setEnabled(bool(self.files.files) and self.worker is None))
 
         action_row.addWidget(self.progress, 1)
         action_row.addWidget(self.status_label)
@@ -268,7 +267,7 @@ class AEDowngradeInterface(QWidget):
                 self.tr("降级完成"),
                 self.tr(f"已生成 {len(saved)} 个新工程"),
                 duration=INFOBAR_DURATION_SUCCESS,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         else:
@@ -279,7 +278,7 @@ class AEDowngradeInterface(QWidget):
                 self.tr("结果"),
                 "\n".join(dict.fromkeys(self._notes))[:500],
                 duration=6000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         if errors:
@@ -287,7 +286,7 @@ class AEDowngradeInterface(QWidget):
                 self.tr("部分工程失败"),
                 "\n".join(errors[:5]),
                 duration=INFOBAR_DURATION_ERROR,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         self.worker = None
@@ -311,7 +310,7 @@ class AEDowngradeInterface(QWidget):
         InfoBar.warning(
             self.tr("提示"), message,
             duration=INFOBAR_DURATION_WARNING,
-            position=InfoBarPosition.BOTTOM, parent=self,
+            position=InfoBarPosition.TOP, parent=self,
         )
 
     def dragEnterEvent(self, event):

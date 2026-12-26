@@ -12,7 +12,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from videocaptioner.ui.components.tool_layout import configure_tool_layout, fit_tool_header, ToolFileTable
 from qfluentwidgets import (
+    PrimaryPushButton,
     Action,
     ComboBox,
     InfoBar,
@@ -20,7 +22,8 @@ from qfluentwidgets import (
     ProgressBar,
     PushButton,
     RoundMenu,
-    TableWidget,
+    BodyLabel,
+    SubtitleLabel,
 )
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -39,6 +42,7 @@ from videocaptioner.core.entities import (
     SupportedVideoFormats,
 )
 from videocaptioner.core.utils.platform_utils import open_folder
+from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.thread.batch_process_thread import (
     BatchProcessThread,
     BatchTask,
@@ -59,8 +63,8 @@ class BatchProcessInterface(QWidget):
     def init_ui(self):
         # 创建主布局
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(16, 16, 16, 16)
-        main_layout.setSpacing(8)
+        configure_tool_layout(main_layout)
+        main_layout.addWidget(SubtitleLabel(self.tr("批量处理"), self))
 
         # 顶部控制区域
         top_layout = QHBoxLayout()
@@ -81,21 +85,24 @@ class BatchProcessInterface(QWidget):
 
         # 控制按钮
         self.add_file_btn = PushButton(self.tr("添加文件"), icon=FIF.ADD)
-        self.start_all_btn = PushButton(self.tr("开始处理"), icon=FIF.PLAY)
-        self.clear_btn = PushButton(self.tr("清空列表"), icon=FIF.DELETE)
-
-        # 添加到顶部布局
-        top_layout.addWidget(self.task_type_combo)
+        self.start_all_btn = PrimaryPushButton(self.tr("开始处理"), icon=FIF.PLAY)
+        self.clear_btn = PushButton(self.tr("清空"), icon=FIF.BROOM)
+        self.remove_btn = PushButton(self.tr("移除选中"), icon=FIF.DELETE)
+        self.remove_btn.setToolTip(self.tr("移除选中任务，正在处理的任务会被取消"))
+        self.remove_btn.clicked.connect(self._remove_selected)
+        self.task_description = BodyLabel("", self)
+        self._update_task_description()
+        cfg.need_video.valueChanged.connect(self._update_task_description)
+        main_layout.addWidget(self.task_description)
         top_layout.addWidget(self.add_file_btn)
+        top_layout.addWidget(self.remove_btn)
         top_layout.addWidget(self.clear_btn)
-
-        top_layout.addStretch()
-        top_layout.addWidget(self.start_all_btn)
-
-        # 创建任务表格
-        self.task_table = TableWidget()
+        top_layout.addStretch(1)
+        top_layout.addWidget(BodyLabel(self.tr("任务类型"), self))
+        top_layout.addWidget(self.task_type_combo)
+        self.task_table = ToolFileTable(self, self.tr("拖入文件，或点击上方「添加文件」"))
         self.task_table.setColumnCount(3)
-        self.task_table.setHorizontalHeaderLabels(["文件名", "进度", "状态"])
+        self.task_table.setHorizontalHeaderLabels(["文件", "进度", "状态"])
 
         # 设置表格样式
         self.task_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
@@ -104,14 +111,6 @@ class BatchProcessInterface(QWidget):
         self.task_table.setColumnWidth(1, 250)  # 进度条列宽
         self.task_table.setColumnWidth(2, 160)  # 状态列宽
 
-        # 设置行高
-        self.task_table.verticalHeader().setDefaultSectionSize(40)  # 设置默认行高
-
-        # 设置表格边框
-        self.task_table.setBorderVisible(True)
-        self.task_table.setBorderRadius(12)
-
-        # 设置表格不可编辑
         self.task_table.setEditTriggers(QTableWidget.NoEditTriggers)
 
         # 设置表格大小策略
@@ -123,13 +122,30 @@ class BatchProcessInterface(QWidget):
 
         # 添加到主布局
         main_layout.addLayout(top_layout)
-        main_layout.addWidget(self.task_table)
+        main_layout.addWidget(self.task_table, 1)
+        footer = QHBoxLayout()
+        self.task_summary = BodyLabel("", self)
+        footer.addWidget(self.task_summary, 1)
+        footer.addWidget(self.start_all_btn)
+        main_layout.addLayout(footer)
+        self.task_table.itemSelectionChanged.connect(self._update_actions)
+        self.task_table.model().rowsRemoved.connect(self._update_actions)
+        self.task_table.model().modelReset.connect(self._update_actions)
+        self._update_actions()
 
         # 连接信号
         self.add_file_btn.clicked.connect(self.on_add_file_clicked)
         self.start_all_btn.clicked.connect(self.start_all_tasks)
         self.clear_btn.clicked.connect(self.clear_tasks)
         self.task_type_combo.currentTextChanged.connect(self.on_task_type_changed)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        fit_tool_header(self.layout(), event.size())
+        self.task_description.show()
+        narrow = event.size().width() < 820
+        self.task_table.setColumnWidth(1, 154 if narrow else 250)
+        self.task_table.setColumnWidth(2, 104 if narrow else 160)
 
     def setup_connections(self):
         # 批处理线程信号连接
@@ -253,7 +269,7 @@ class BatchProcessInterface(QWidget):
                         title="任务已存在",
                         content="任务已存在",
                         duration=INFOBAR_DURATION_WARNING,
-                        position=InfoBarPosition.TOP_RIGHT,
+                        position=InfoBarPosition.TOP,
                         parent=self,
                     )
                     break
@@ -306,6 +322,19 @@ class BatchProcessInterface(QWidget):
         font.setBold(True)
         status.setFont(font)
         self.task_table.setItem(row, 2, status)
+        self._update_actions()
+
+    def _remove_selected(self):
+        rows = sorted({i.row() for i in self.task_table.selectedIndexes()}, reverse=True)
+        for row in rows:
+            self.cancel_task(self.task_table.item(row, 0).toolTip())
+
+    def _update_actions(self, *_):
+        count = self.task_table.rowCount()
+        self.task_summary.setText(self.tr("共 {0} 个任务").format(count))
+        self.start_all_btn.setEnabled(count > 0)
+        self.clear_btn.setEnabled(count > 0)
+        self.remove_btn.setEnabled(bool(self.task_table.selectedIndexes()))
 
     def show_context_menu(self, pos):
         row = self.task_table.rowAt(pos.y())
@@ -446,17 +475,15 @@ class BatchProcessInterface(QWidget):
         self.batch_thread.stop_all()
         self.task_table.setRowCount(0)
 
-    def on_task_type_changed(self, task_type: str):
-        # 显示任务类型说明
+    def _update_task_description(self):
+        task_type = self.task_type_combo.currentText()
         description = self.task_type_descriptions.get(task_type, "")
-        if description:
-            InfoBar.info(
-                title=task_type,
-                content=description,
-                duration=INFOBAR_DURATION_INFO,
-                position=InfoBarPosition.BOTTOM,
-                parent=self,
-            )
+        if task_type == str(BatchTaskType.FULL_PROCESS) and not cfg.need_video.value:
+            description = self.tr("转录 → 字幕处理 → 不合成视频")
+        self.task_description.setText(description)
+
+    def on_task_type_changed(self, task_type: str):
+        self._update_task_description()
         # 清空当前任务列表
         self.clear_tasks()
 

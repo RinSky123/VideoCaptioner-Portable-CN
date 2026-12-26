@@ -15,7 +15,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from videocaptioner.ui.components.tool_layout import configure_tool_layout
 from qfluentwidgets import (
+    PrimaryPushButton,
     BodyLabel,
     CheckBox,
     ComboBox,
@@ -172,8 +174,7 @@ class CompressInterface(QWidget):
     def _init_ui(self):
         # 和转码页一致：不套整页滚动区，默认窗口下所有选项和按钮直接可见。
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 16, 30, 16)
-        layout.setSpacing(8)
+        configure_tool_layout(layout)
 
         title = SubtitleLabel(self.tr("视频压缩"), self)
         desc = BodyLabel(
@@ -181,6 +182,8 @@ class CompressInterface(QWidget):
             self,
         )
         desc.setWordWrap(False)
+        self.title_label = title
+        self.desc_label = desc
         layout.addWidget(title)
         layout.addWidget(desc)
 
@@ -323,14 +326,16 @@ class CompressInterface(QWidget):
         self.progress = ProgressBar(self)
         self.progress.setValue(0)
         self.status_label = BodyLabel(self.tr("就绪"), self)
-        self.status_label.setMinimumWidth(260)
+        self.status_label.setFixedWidth(212)
         self.open_btn = PushButton(self.tr("打开输出目录"), self, FIF.FOLDER)
         self.open_btn.clicked.connect(self._open_output)
         self.cancel_btn = PushButton(self.tr("取消"), self, FIF.CANCEL)
         self.cancel_btn.clicked.connect(self._cancel)
         self.cancel_btn.setVisible(False)
-        self.start_btn = PushButton(self.tr("开始压制"), self, FIF.PLAY)
+        self.start_btn = PrimaryPushButton(self.tr("开始压缩"), self, FIF.PLAY)
         self.start_btn.clicked.connect(self._start)
+        self.start_btn.setEnabled(False)
+        self.files.changed.connect(lambda: self.start_btn.setEnabled(bool(self.files.files) and self.worker is None))
 
         action_row.addWidget(self.progress, 1)
         action_row.addWidget(self.status_label)
@@ -477,7 +482,7 @@ class CompressInterface(QWidget):
         self.start_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.progress.setValue(0)
-        self.status_label.setText(self.tr("开始压制…"))
+        self.status_label.setText(self.tr("开始压缩…"))
         self._notes = []
         self.files.reset_status()
         self.files.setEnabled(False)
@@ -518,7 +523,7 @@ class CompressInterface(QWidget):
                 self.tr("压制完成"),
                 self.tr(f"已生成 {len(saved)} 个文件"),
                 duration=INFOBAR_DURATION_SUCCESS,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         elif cancelled:
@@ -531,7 +536,7 @@ class CompressInterface(QWidget):
                 self.tr("结果"),
                 "\n".join(dict.fromkeys(self._notes))[:600],
                 duration=8000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         if errors:
@@ -539,7 +544,7 @@ class CompressInterface(QWidget):
                 self.tr("部分文件失败"),
                 "\n".join(errors[:5]),
                 duration=INFOBAR_DURATION_ERROR,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
         self.worker = None
@@ -564,7 +569,7 @@ class CompressInterface(QWidget):
         InfoBar.warning(
             self.tr("提示"), message,
             duration=INFOBAR_DURATION_WARNING,
-            position=InfoBarPosition.BOTTOM, parent=self,
+            position=InfoBarPosition.TOP, parent=self,
         )
 
     # 页面空白处也支持拖放

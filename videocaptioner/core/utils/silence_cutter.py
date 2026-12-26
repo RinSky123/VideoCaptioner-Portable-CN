@@ -2,7 +2,7 @@
 
 算法思路参考 Premiere「Silence Remover」类插件：
 - 按固定采样窗口（默认 50ms）计算所选声道的 RMS 音量；
-- 低于噪声阈值（百分比 × 满幅）且持续时间超过最短静音的窗口段记为静音区间；
+- 低于噪声阈值（百分比 × 满幅）且持续时间达到最短静音的窗口段记为静音区间；
 - 静音区间首尾可按前后偏移收缩，最后一段若距结尾不足 1 秒则忽略；
 - 切视频时把静音区间去掉，只保留有声段并重新拼接。
 """
@@ -288,7 +288,6 @@ def detect_silence_gaps(
         return []
     duration = max(int(analysis.duration_ms or 0), len(rms) * sampling)
     threshold = max(0.0, min(1.0, float(noise_percent) / 100.0))
-    min_frames = max(0.0, float(min_silence_ms) / sampling)
 
     gaps: List[Tuple[int, int]] = []
     n = len(rms)
@@ -298,7 +297,7 @@ def detect_silence_gaps(
             g = i
             while g < n and rms[g] < threshold:
                 g += 1
-            if (g - i) > min_frames:
+            if min(g * sampling, duration) - i * sampling >= min_silence_ms:
                 start = (i + offset_in_ms / sampling) * sampling
                 end = (g - offset_out_ms / sampling) * sampling
                 start = max(0.0, min(float(duration), start))

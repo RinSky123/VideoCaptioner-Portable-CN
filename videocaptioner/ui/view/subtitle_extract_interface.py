@@ -16,7 +16,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from videocaptioner.ui.components.tool_layout import configure_tool_layout, fit_tool_header, ToolFileTable
 from qfluentwidgets import (
+    PrimaryPushButton,
     BodyLabel,
     InfoBar,
     InfoBarPosition,
@@ -105,20 +107,17 @@ class SubtitleExtractInterface(QWidget):
     # ------------------------------------------------------------------ UI
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 20, 30, 20)
-        layout.setSpacing(12)
+        configure_tool_layout(layout)
 
         title = SubtitleLabel(self.tr("提取内嵌字幕"), self)
         layout.addWidget(title)
 
         desc = BodyLabel(
             self.tr(
-                "从 MKV / MP4 等视频里把内嵌的软字幕轨导出成 SRT，"
-                "导出后可以拿到「主页」继续断句和翻译。"
+                "从 MKV、MP4 等视频中提取文本字幕轨，另存为 SRT 文件。"
             ),
             self,
         )
-        desc.setWordWrap(True)
         layout.addWidget(desc)
 
         # 文件选择行
@@ -126,38 +125,34 @@ class SubtitleExtractInterface(QWidget):
         file_row.setSpacing(8)
 
         self.file_label = BodyLabel(self.tr("还没有选择视频文件"), self)
-        self.file_label.setWordWrap(True)
+        self.file_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.choose_btn = PushButton(self.tr("选择视频"), self, FIF.FOLDER)
         self.choose_btn.clicked.connect(self._choose_file)
 
-        self.open_folder_btn = PushButton(self.tr("打开所在文件夹"), self, FIF.FOLDER)
+        self.open_folder_btn = PushButton(self.tr("打开输出目录"), self, FIF.FOLDER)
         self.open_folder_btn.clicked.connect(self._open_folder)
         self.open_folder_btn.setEnabled(False)
 
-        file_row.addWidget(self.file_label, 1)
         file_row.addWidget(self.choose_btn)
-        file_row.addWidget(self.open_folder_btn)
+        file_row.addWidget(self.file_label, 1)
         layout.addLayout(file_row)
 
         # 轨道列表
-        self.table = TableWidget(self)
+        self.table = ToolFileTable(self, self.tr("拖入视频，或点击上方「选择视频」"))
         self.table.setColumnCount(4)
         self.table.setHorizontalHeaderLabels(
             [self.tr("字幕轨"), self.tr("语言"), self.tr("格式"), self.tr("可提取")]
         )
-        self.table.setBorderVisible(True)
-        self.table.setBorderRadius(8)
         self.table.setEditTriggers(TableWidget.NoEditTriggers)
-        self.table.verticalHeader().setDefaultSectionSize(42)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.Fixed)
         header.setSectionResizeMode(2, QHeaderView.Fixed)
         header.setSectionResizeMode(3, QHeaderView.Fixed)
-        self.table.setColumnWidth(1, 180)
-        self.table.setColumnWidth(2, 150)
-        self.table.setColumnWidth(3, 150)
+        self.table.setColumnWidth(1, 132)
+        self.table.setColumnWidth(2, 106)
+        self.table.setColumnWidth(3, 106)
         layout.addWidget(self.table, 1)
 
         # 操作行
@@ -168,7 +163,7 @@ class SubtitleExtractInterface(QWidget):
         self.extract_selected_btn.clicked.connect(self._extract_selected)
         self.extract_selected_btn.setEnabled(False)
 
-        self.extract_all_btn = PushButton(self.tr("全部提取"), self, FIF.DOWNLOAD)
+        self.extract_all_btn = PrimaryPushButton(self.tr("全部提取"), self, FIF.DOWNLOAD)
         self.extract_all_btn.clicked.connect(self._extract_all)
         self.extract_all_btn.setEnabled(False)
 
@@ -177,22 +172,38 @@ class SubtitleExtractInterface(QWidget):
         self.refresh_btn.clicked.connect(self._reload_tracks)
         self.refresh_btn.setEnabled(False)
 
-        action_row.addWidget(self.file_label, 0) if False else None
+        file_row.insertWidget(1, self.refresh_btn)
+        output = QHBoxLayout()
+        output.setSpacing(8)
+        output.addWidget(BodyLabel(self.tr("输出目录"), self))
+        output.addWidget(BodyLabel(self.tr("与源视频相同"), self), 1)
+        layout.addLayout(output)
+        self.progress_bar = ProgressBar(self)
+        self.progress_bar.setVisible(False)
+        self.progress_label = BodyLabel("", self)
+        self.progress_label.setMaximumWidth(180)
+        self.progress_label.setVisible(False)
+        action_row.addWidget(self.progress_bar, 1)
+        action_row.addWidget(self.progress_label)
         action_row.addStretch(1)
-        action_row.addWidget(self.refresh_btn)
+        action_row.addWidget(self.open_folder_btn)
         action_row.addWidget(self.extract_selected_btn)
         action_row.addWidget(self.extract_all_btn)
         layout.addLayout(action_row)
 
-        # 进度
-        self.progress_bar = ProgressBar(self)
-        self.progress_bar.setVisible(False)
-        self.progress_label = BodyLabel("", self)
-        self.progress_label.setVisible(False)
-        layout.addWidget(self.progress_bar)
-        layout.addWidget(self.progress_label)
-
     # -------------------------------------------------------------- 文件选择
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        fit_tool_header(self.layout(), event.size())
+        if self.video_path:
+            self._show_filename()
+
+    def _show_filename(self):
+        name = Path(self.video_path).name
+        self.file_label.setText(self.file_label.fontMetrics().elidedText(
+            name, Qt.ElideMiddle, max(100, self.width() - 240)
+        ))
+
     def _choose_file(self):
         patterns = " ".join(f"*{ext}" for ext in sorted(SUPPORTED_CONTAINERS))
         path, _ = QFileDialog.getOpenFileName(
@@ -214,7 +225,7 @@ class SubtitleExtractInterface(QWidget):
             return
 
         self.video_path = path
-        self.file_label.setText(Path(path).name)
+        self._show_filename()
         self.file_label.setToolTip(path)
         self.open_folder_btn.setEnabled(True)
         self._reload_tracks()
@@ -225,6 +236,7 @@ class SubtitleExtractInterface(QWidget):
 
         # 换视频/重新读取时先丢掉旧轨道，探测失败也不能让旧轨道继续可导出
         self.tracks = []
+        self.table.set_empty_hint(self.tr("正在读取字幕轨…"))
         self.table.setRowCount(0)
         self.extract_selected_btn.setEnabled(False)
         self.extract_all_btn.setEnabled(False)
@@ -255,7 +267,7 @@ class SubtitleExtractInterface(QWidget):
                 self.tr("没有字幕轨"),
                 self.tr("这个视频里没有内嵌软字幕。如果字幕是画面上的硬字幕，需要 OCR，本功能不支持。"),
                 duration=5000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
             return
@@ -267,7 +279,7 @@ class SubtitleExtractInterface(QWidget):
             self.tr("读取完成"),
             self.tr(f"找到 {len(tracks)} 条字幕轨，其中 {len(extractable)} 条可以转成 SRT"),
             duration=3000,
-            position=InfoBarPosition.BOTTOM,
+            position=InfoBarPosition.TOP,
             parent=self,
         )
 
@@ -346,7 +358,7 @@ class SubtitleExtractInterface(QWidget):
                 self.tr("提取完成"),
                 self.tr(f"已导出 {len(saved)} 个字幕文件：\n{names}"),
                 duration=6000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
             open_folder(str(Path(saved[0]).parent))
@@ -356,7 +368,7 @@ class SubtitleExtractInterface(QWidget):
                 self.tr("部分字幕未提取"),
                 "\n".join(skipped[:5]),
                 duration=8000,
-                position=InfoBarPosition.BOTTOM,
+                position=InfoBarPosition.TOP,
                 parent=self,
             )
 
@@ -376,6 +388,7 @@ class SubtitleExtractInterface(QWidget):
             return
 
         # 空闲：清空状态文字，避免残留"正在读取…"
+        self.table.set_empty_hint(self.tr("未读取到字幕轨，可更换视频或重新读取"))
         self.progress_label.setText("")
         self.progress_label.setVisible(False)
 

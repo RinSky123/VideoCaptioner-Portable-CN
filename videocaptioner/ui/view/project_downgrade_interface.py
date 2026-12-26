@@ -1,6 +1,7 @@
 """工程降级：Premiere 与 After Effects 两个子页面。"""
 
 from PyQt5.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
+from videocaptioner.ui.components.tool_layout import configure_tool_layout, fit_tool_header
 from qfluentwidgets import BodyLabel, SegmentedWidget, SubtitleLabel
 
 from videocaptioner.ui.view.ae_downgrade_interface import AEDowngradeInterface
@@ -16,18 +17,17 @@ class ProjectDowngradeInterface(QWidget):
         self.setWindowTitle(self.tr("工程降级"))
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 20, 30, 20)
-        layout.setSpacing(10)
+        configure_tool_layout(layout)
+        self._tool_layout = layout
 
         title = SubtitleLabel(self.tr("工程降级"), self)
         desc = BodyLabel(
             self.tr(
-                "把高版本 Premiere / After Effects 工程改成低版本可打开的格式。"
-                "全部在本机处理，不上传文件；转换只生成新文件，原工程保持不变。"
+                "为 Premiere 或 After Effects 生成低版本工程副本。仅在本机处理，不修改原文件。"
             ),
             self,
         )
-        desc.setWordWrap(True)
+        desc.setWordWrap(False)
         layout.addWidget(title)
         layout.addWidget(desc)
 
@@ -60,3 +60,7 @@ class ProjectDowngradeInterface(QWidget):
     def shutdown(self):
         self.pr_page.shutdown()
         self.ae_page.shutdown()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        fit_tool_header(self._tool_layout, event.size())

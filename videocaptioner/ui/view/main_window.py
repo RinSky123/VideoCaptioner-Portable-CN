@@ -5,7 +5,8 @@ import shutil
 import psutil
 from PyQt5.QtCore import QSettings, QSize, Qt, QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices, QIcon
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QSizePolicy, QVBoxLayout, QWidget
+from qfluentwidgets import ScrollArea
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
     FluentWindow,
@@ -85,6 +86,23 @@ class MainWindow(FluentWindow):
 
         # 初始化导航界面
         self.initNavigation()
+        # 只让内容过大的工具页独立滚动，不改变视频渲染窗口的父级。
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setMinimumHeight(560)
+        self.stackedWidget.view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        for page in (self.homeInterface, self.compressInterface, self.transcodeInterface,
+                     self.projectDowngradeInterface, self.subtitleStyleInterface):
+            content = QWidget()
+            content.setLayout(page.layout())
+            scroll = ScrollArea(page)
+            scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(content)
+            content.setAutoFillBackground(False)
+            scroll.viewport().setAutoFillBackground(False)
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(scroll)
         # 子页面创建完后再套用一次启动时的大小/最大化状态，
         # 此时启动画面还盖着，用户不会看到窗口跳动。
         if getattr(self, "_startup_geometry", None) is not None:
@@ -355,6 +373,10 @@ class MainWindow(FluentWindow):
             self.transcodeInterface.shutdown()
         except Exception:
             logger.exception("关闭转码线程失败")
+        try:
+            self.silenceInterface.shutdown()
+        except Exception:
+            logger.exception("关闭去气口页面失败")
         try:
             self.compressInterface.shutdown()
         except Exception:
