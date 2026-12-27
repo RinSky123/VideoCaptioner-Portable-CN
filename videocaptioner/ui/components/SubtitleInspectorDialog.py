@@ -228,8 +228,9 @@ class FlowBar(QWidget):
     右侧编辑按钮），放不下时分组整体换行到下一行并靠右。
     """
 
-    def __init__(self, parent=None, h_spacing=6, v_spacing=6):
+    def __init__(self, parent=None, h_spacing=6, v_spacing=6, *, center_items=False):
         super().__init__(parent)
+        self._center_items = center_items
         self._widgets = []
         self._items = []
         self._h_spacing = int(h_spacing)
@@ -337,15 +338,14 @@ class FlowBar(QWidget):
                 max(0.0, (avail - natural) / stretches) if stretches else 0.0
             )
             x = float(left)
-            line_height = 0
+            line_height = max(e[2] for e in entries if e is not None)
             for entry in entries:
                 if entry is None:
                     x += extra
                     continue
                 widget, ww, hh = entry
-                placements.append((widget, int(round(x)), top, ww, hh))
+                placements.append((widget, int(round(x)), top + ((line_height - hh) // 2 if self._center_items else 0), ww, hh))
                 x += ww + self._h_spacing
-                line_height = max(line_height, hh)
             total = top + line_height + margins.bottom()
         else:
             # 按弹性间隔分组：第一组左对齐，后续分组整体靠右换行
@@ -390,13 +390,12 @@ class FlowBar(QWidget):
                         if group_index == 0
                         else left + avail - line_w
                     )
-                    line_height = 0
+                    line_height = max(item[2] for item in line_items)
                     for widget, ww, hh in line_items:
                         placements.append(
-                            (widget, int(round(x)), y, ww, hh)
+                            (widget, int(round(x)), y + ((line_height - hh) // 2 if self._center_items else 0), ww, hh)
                         )
                         x += ww + self._h_spacing
-                        line_height = max(line_height, hh)
                     y += line_height + self._v_spacing
             total = y - self._v_spacing + margins.bottom()
         for widget, wx, wy, ww, hh in placements:
@@ -4675,7 +4674,7 @@ class SubtitleInspectorPage(QWidget):
         self.wave_scroll.valueChanged.connect(self._on_wave_scroll)
         root.addWidget(self.wave_scroll)
 
-        bottom_bar = FlowBar(self, 10, 6)
+        bottom_bar = FlowBar(self, 10, 6, center_items=True)
         bottom = bottom_bar
         self.status_label = CaptionLabel(self.tr("未选择字幕"), self)
         bottom.addWidget(self.status_label)
