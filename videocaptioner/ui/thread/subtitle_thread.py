@@ -153,8 +153,6 @@ class SubtitleThread(QThread):
             assert subtitle_config is not None, self.tr("字幕配置为空")
 
             asr_data = ASRData.from_subtitle_file(subtitle_path)
-            # 旧字幕文件也可能带着片尾静音里重复前文的幻觉
-            asr_data.drop_trailing_repeats(audio_path=getattr(self.task, "video_path", None))
             self.cancel_token.check()
 
             # 时间轴已在转录阶段处理完毕，这里不再做音频停顿分析/时间轴修正。

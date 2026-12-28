@@ -129,6 +129,7 @@ from videocaptioner.ui.components.SpinBoxSettingCard import (
 )
 from videocaptioner.core.utils.text_utils import count_words
 from videocaptioner.core.utils.platform_words import PlatformWordsScanner
+from videocaptioner.core.utils.hallucination import detect_trailing_hallucinations
 from videocaptioner.core.utils.video_utils import (
     get_media_duration_ms,
     get_video_fps,
@@ -3834,6 +3835,31 @@ class SemanticSplitThread(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+class HallucinationDetectThread(QThread):
+    """后台检测片尾疑似幻觉字幕；只分析副本，不改动检查页字幕。"""
+
+    done = pyqtSignal(int, object)
+    failed = pyqtSignal(int, str)
+
+    def __init__(self, generation: int, segments, audio_path, parent=None):
+        super().__init__(parent)
+        self.generation = generation
+        self._segments = [
+            ASRDataSeg(seg.text or "", int(seg.start_time), int(seg.end_time))
+            for seg in segments
+        ]
+        self.audio_path = audio_path
+
+    def run(self):
+        try:
+            hits = detect_trailing_hallucinations(
+                self._segments, audio_path=self.audio_path
+            )
+            self.done.emit(self.generation, hits)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(self.generation, f"{type(exc).__name__}: {exc}")
+
+
 class SubtitleInspectorPage(QWidget):
     """主窗口内的精准检查页面（不是弹窗）。"""
 
@@ -3865,6 +3891,8 @@ class SubtitleInspectorPage(QWidget):
         self._play_seg_index = -1
         self._highlighted_rows = set()
         self._banned_hits_by_row = {}
+        self._hallucination_rows = {}
+        self._hallucination_generation = 0
         # 多轨校对：双语（原文+译文）/ 参考轨（主轨+第二份只读字幕）
         try:
             self._multitrack = bool(cfg.inspector_multitrack.value)
@@ -3926,6 +3954,7 @@ class SubtitleInspectorPage(QWidget):
         self._scrub_preview_enabled = True
         self._align_thread: Optional[TimelineAlignThread] = None
         self._semantic_split_thread: Optional[SemanticSplitThread] = None
+        self._hallucination_thread: Optional[HallucinationDetectThread] = None
         self._scrub_was_playing = False
         self._scrub_target_ms = 0
         self._last_scrub_time = 0.0
@@ -4242,6 +4271,10 @@ class SubtitleInspectorPage(QWidget):
             old_layout.deleteLater()
         self.video_placeholder.show()
         self._stop_loop()
+        self._invalidate_hallucinations()
+        for row in range(self.table.rowCount()):
+            if row not in getattr(self, "_highlighted_rows", set()):
+                self._reset_row_style(row)
         self.video_path = path if Path(path).is_file() else None
         if not self.subtitle_path and not self._dirty:
             self._draft = InspectorDraft(None, self.video_path)
@@ -4498,6 +4531,18 @@ class SubtitleInspectorPage(QWidget):
         )
         self.banned_button.clicked.connect(self.check_banned_words)
         search_row.addWidget(self.banned_button)
+
+        self.hallucination_button = PushButton(
+            self.tr("检测幻觉字幕"), self, icon=FIF.SEARCH
+        )
+        self.hallucination_button.setToolTip(
+            self.tr(
+                "检查片尾静音里疑似重复前文的幻觉字幕并高亮标记；"
+                "不会修改或删除任何字幕"
+            )
+        )
+        self.hallucination_button.clicked.connect(self.check_hallucinations)
+        search_row.addWidget(self.hallucination_button)
 
         self.undo_button = PushButton(self.tr("撤销"), self, icon=FIF.RETURN)
         self.undo_button.clicked.connect(self.undo)
@@ -4949,6 +4994,7 @@ class SubtitleInspectorPage(QWidget):
     def _load_data(self):
         self._highlighted_rows = set()
         self._banned_hits_by_row = {}
+        self._invalidate_hallucinations()
         self._play_seg_index = -1
         self._syncing = True
         self.table.setRowCount(len(self.segments))
@@ -6515,6 +6561,18 @@ class SubtitleInspectorPage(QWidget):
             shown += self.tr(" 等 {0} 处").format(len(labels))
         return self.tr("违禁词：") + shown
 
+    def _hallucination_tooltip(self, hit) -> str:
+        source = getattr(hit, "matched_row", -1) + 1
+        ratio = getattr(hit, "similarity", 0.0) * 100
+        where = (
+            self.tr("位于片尾静音区间")
+            if getattr(hit, "silent", False)
+            else self.tr("未校验静音，仅按文本判断")
+        )
+        return self.tr(
+            "疑似幻觉字幕：与第 {0} 条字幕相似（{1:.0f}%），{2}；仅高亮，不会自动删除"
+        ).format(source, ratio, where)
+
     def _reset_row_style(self, row: int):
         if not (0 <= row < self.table.rowCount()):
             return
@@ -6529,12 +6587,20 @@ class SubtitleInspectorPage(QWidget):
                     > self.line_limit
                 )
             banned = getattr(self, "_banned_hits_by_row", {}).get(row)
+            hallucination = getattr(self, "_hallucination_rows", {}).get(row)
             for col in range(self.table.columnCount()):
                 item = self.table.item(row, col)
                 if item is None:
                     continue
                 item.setData(Qt.BackgroundRole, None)
                 item.setData(Qt.ForegroundRole, None)
+            text_item = self.table.item(row, 3)
+            overlong_tip = self.tr("超出单行上限：{0}/{1}").format(
+                count_words(self.segments[row].text or "")
+                if 0 <= row < len(self.segments)
+                else 0,
+                self.line_limit,
+            )
             if banned:
                 bg = QBrush(QColor(255, 82, 82, 42))
                 for col in range(self.table.columnCount()):
@@ -6545,24 +6611,31 @@ class SubtitleInspectorPage(QWidget):
                     item = self.table.item(row, col)
                     if item is not None:
                         item.setForeground(QColor("#FF6B6B"))
-                text_item = self.table.item(row, 3)
                 if text_item is not None:
-                    text_item.setToolTip(self._banned_tooltip(banned))
+                    tip = self._banned_tooltip(banned)
+                    if hallucination:
+                        tip += "\n" + self._hallucination_tooltip(hallucination)
+                    text_item.setToolTip(tip)
+                return
+            if hallucination:
+                bg = QBrush(QColor(168, 85, 247, 52))
+                for col in range(self.table.columnCount()):
+                    item = self.table.item(row, col)
+                    if item is not None:
+                        item.setBackground(bg)
+                if text_item is not None:
+                    tip = self._hallucination_tooltip(hallucination)
+                    if overlong:
+                        text_item.setForeground(QColor("#F0A020"))
+                        tip += "\n" + overlong_tip
+                    text_item.setToolTip(tip)
                 return
             if overlong:
-                text_item = self.table.item(row, 3)
                 if text_item is not None:
                     text_item.setForeground(QColor("#F0A020"))
-                    text_item.setToolTip(
-                        self.tr("超出单行上限：{0}/{1}").format(
-                            count_words(self.segments[row].text or ""),
-                            self.line_limit,
-                        )
-                    )
-            else:
-                text_item = self.table.item(row, 3)
-                if text_item is not None:
-                    text_item.setToolTip("")
+                    text_item.setToolTip(overlong_tip)
+            elif text_item is not None:
+                text_item.setToolTip("")
         finally:
             self._syncing = previous_syncing
 
@@ -6738,6 +6811,8 @@ class SubtitleInspectorPage(QWidget):
             start, end = parsed
             seg.start_time = min(start, end - 1)
             seg.end_time = max(end, start + 1)
+        if row in getattr(self, "_hallucination_rows", {}):
+            self._hallucination_rows.pop(row, None)
         self._refresh_row_meta(row)
         self._update_multitrack_lines()
         self._mark_dirty()
@@ -6798,6 +6873,8 @@ class SubtitleInspectorPage(QWidget):
         # 文本被改动后，该行旧的违禁词标记不再准确，先清掉
         if row in getattr(self, "_banned_hits_by_row", {}):
             self._banned_hits_by_row.pop(row, None)
+        if row in getattr(self, "_hallucination_rows", {}):
+            self._hallucination_rows.pop(row, None)
         self._refresh_row_meta(row)
         self._fit_row_height(row)
         self._update_multitrack_lines()
@@ -6887,6 +6964,8 @@ class SubtitleInspectorPage(QWidget):
                 self._syncing = False
             self._highlight_rows([row])
         self.current_row = row
+        if row in getattr(self, "_hallucination_rows", {}):
+            self._hallucination_rows.pop(row, None)
         self._refresh_row_meta(row)
         self._mark_dirty()
         seg = self.segments[row]
@@ -7000,6 +7079,109 @@ class SubtitleInspectorPage(QWidget):
         )
         dialog = BannedWordsDialog(all_hits, self.segments, self)
         dialog.exec_()
+
+    def _invalidate_hallucinations(self):
+        self._hallucination_generation = (
+            getattr(self, "_hallucination_generation", 0) + 1
+        )
+        self._hallucination_rows = {}
+
+    def _set_hallucination_busy(self, busy: bool):
+        button = getattr(self, "hallucination_button", None)
+        if button is not None:
+            button.setEnabled(not busy)
+            button.setText(
+                self.tr("检测中…") if busy else self.tr("检测幻觉字幕")
+            )
+
+    def check_hallucinations(self):
+        """检测片尾疑似幻觉字幕并高亮，不删除也不改写任何字幕。"""
+        if not self.segments:
+            InfoBar.info(
+                self.tr("幻觉字幕检测"),
+                self.tr("当前没有字幕可检测"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        thread = getattr(self, "_hallucination_thread", None)
+        if thread is not None and thread.isRunning():
+            return
+        self._finish_table_edit()
+        self._hallucination_rows = {}
+        for row in range(self.table.rowCount()):
+            if row not in getattr(self, "_highlighted_rows", set()):
+                self._reset_row_style(row)
+        thread = HallucinationDetectThread(
+            self._hallucination_generation,
+            self.segments,
+            self.video_path,
+            self,
+        )
+        thread.done.connect(self._on_hallucination_done)
+        thread.failed.connect(self._on_hallucination_failed)
+        thread.finished.connect(self._on_hallucination_finished)
+        self._hallucination_thread = thread
+        self._set_hallucination_busy(True)
+        thread.start()
+
+    def _on_hallucination_done(self, generation: int, hits):
+        if generation != self._hallucination_generation:
+            return
+        self._hallucination_rows = dict(hits or {})
+        for row in range(self.table.rowCount()):
+            if row not in getattr(self, "_highlighted_rows", set()):
+                self._reset_row_style(row)
+        if not self._hallucination_rows:
+            InfoBar.success(
+                self.tr("幻觉字幕检测"),
+                self.tr("未发现疑似幻觉字幕"),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        count = len(self._hallucination_rows)
+        if any(
+            getattr(hit, "silent", False)
+            for hit in self._hallucination_rows.values()
+        ):
+            message = self.tr(
+                "发现 {0} 条疑似片尾幻觉字幕，已高亮标记（不会自动删除）"
+            ).format(count)
+        elif self.video_path:
+            message = self.tr(
+                "静音校验未完成，仅按文本重复判断；发现 {0} 条疑似幻觉字幕，"
+                "已高亮标记（不会自动删除）"
+            ).format(count)
+        else:
+            message = self.tr(
+                "未导入音视频，仅按文本重复判断；发现 {0} 条疑似幻觉字幕，"
+                "已高亮标记（不会自动删除）"
+            ).format(count)
+        InfoBar.warning(
+            self.tr("幻觉字幕检测"),
+            message,
+            duration=6000,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _on_hallucination_failed(self, generation: int, error: str):
+        if generation != self._hallucination_generation:
+            return
+        InfoBar.error(
+            self.tr("幻觉字幕检测"),
+            self.tr("检测失败：{0}").format(error),
+            duration=5000,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _on_hallucination_finished(self):
+        self._hallucination_thread = None
+        self._set_hallucination_busy(False)
 
     # --------------------------------------------------------------- 编辑操作
     def _handle_app_key(self, event) -> bool:
@@ -7208,6 +7390,7 @@ class SubtitleInspectorPage(QWidget):
         menu.addSeparator()
         translate_action = add(self.tr("翻译…"))
         banned_action = add(self.tr("检查违禁词"), FIF.FLAG)
+        hallucination_action = add(self.tr("检测幻觉字幕"), FIF.SEARCH)
 
         play_action.triggered.connect(lambda: run(lambda: self.play_row(index)))
         above_action.triggered.connect(
@@ -7233,6 +7416,9 @@ class SubtitleInspectorPage(QWidget):
         )
         banned_action.triggered.connect(
             lambda: run(self.check_banned_words)
+        )
+        hallucination_action.triggered.connect(
+            lambda: run(self.check_hallucinations)
         )
         merge_prev_action.setEnabled(index > 0)
         merge_next_action.setEnabled(index + 1 < len(self.segments))
@@ -7542,6 +7728,7 @@ class SubtitleInspectorPage(QWidget):
         self._overlay_current = None
         self._highlighted_rows = set()
         self._banned_hits_by_row = {}
+        self._invalidate_hallucinations()
         self._play_seg_index = -1
         QTimer.singleShot(0, self._fit_all_rows)
         self.waveform.set_segments(self.segments)
@@ -8724,6 +8911,12 @@ class SubtitleInspectorPage(QWidget):
             self._scrub_audio_engine.stop()
         except Exception:
             pass
+        self._invalidate_hallucinations()
+        if (
+            self._hallucination_thread is not None
+            and self._hallucination_thread.isRunning()
+        ):
+            self._hallucination_thread.wait(3000)
         if self._wave_thread is not None and self._wave_thread.isRunning():
             self._wave_thread.wait(2000)
         self._scrub_timer.stop()
