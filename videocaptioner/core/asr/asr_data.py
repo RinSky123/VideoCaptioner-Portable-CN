@@ -663,18 +663,40 @@ class ASRData:
         min_count: int = 1,
         similarity: float = 0.65,
         single_similarity: float = 0.82,
+        audio_path: Optional[str] = None,
+        silence_ranges: Optional[List[Tuple[int, int]]] = None,
+        min_silence_ms: int = 500,
+        noise_db: int = -30,
     ) -> "ASRData":
         """去掉结尾静音里重复前文的幻觉字幕。
 
         Whisper 在片尾没有对白时，偶尔会把前面一句或几句再“说”一遍，
-        时间戳落在最后的静音里。判断条件：
+        时间戳落在最后的静音里。为避免误删正常的重复台词，删除前要求：
 
-        1. 末尾连续一段字幕前面有一个 >= min_gap_ms 的停顿；
+        1. 最后一段字幕前面有一个 >= min_gap_ms 的停顿；
         2. 末尾这一段每一句都能在更早的字幕里找到相似内容；
-        3. 单句重复要求更高的相似度和至少 3 个字符，避免误删正常的重复台词
-           （例如两声“No!”）；多句重复沿用较低的相似度阈值。
+        3. 重复字幕必须实际落在检测到的片尾静音区间内（有音频时才会执行）；
+        4. 单句重复要求更高的相似度和至少 3 个字符，避免短台词误判。
         """
         if self.is_word_timestamp() or len(self.segments) < 2:
+            return self
+
+        if silence_ranges is None:
+            if not audio_path:
+                return self
+            try:
+                from ..utils.silence_refine import _get_silences
+
+                silence_ranges = _get_silences(
+                    audio_path, min_silence_ms, noise_db, None, 0
+                )
+            except Exception as exc:
+                logger.warning("片尾重复检查跳过：静音分析失败：%s", exc)
+                return self
+        silences = sorted(
+            (int(start), int(end)) for start, end in silence_ranges if end > start
+        )
+        if not silences:
             return self
 
         self.segments.sort(key=lambda s: s.start_time)
@@ -691,6 +713,19 @@ class ASRData:
             if left == right:
                 return True
             return difflib.SequenceMatcher(None, left, right).ratio() >= threshold
+
+        def in_silence(seg: ASRDataSeg) -> bool:
+            """字幕主体落在静音里才算幻觉；只和静音轻微交叠的不删。"""
+            start, end = int(seg.start_time), int(seg.end_time)
+            center = (start + end) // 2
+            duration = max(1, end - start)
+            for a, b in silences:
+                if a <= center <= b:
+                    return True
+                overlap = max(0, min(end, b) - max(start, a))
+                if overlap >= duration * 0.6:
+                    return True
+            return False
 
         # 取最后一个长停顿之后的片尾作为候选，避免把正常出现过的重复段落
         # 从更早的位置误删。候选里的每一句都要能在它之前找到对应内容。
@@ -714,6 +749,8 @@ class ASRData:
             any(similar(text, old, threshold) for old in earlier)
             for text in tail
         ):
+            return self
+        if not all(in_silence(seg) for seg in self.segments[split_at:]):
             return self
 
         removed = len(self.segments) - split_at

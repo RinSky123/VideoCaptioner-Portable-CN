@@ -191,7 +191,7 @@ class TranscriptThread(QThread):
             if duration_ms:
                 asr_data.clamp_to_duration(duration_ms)
             # 断句/时间轴整理后再次检查片尾重复，覆盖词级时间戳整理成句后的情况
-            asr_data.drop_trailing_repeats()
+            asr_data.drop_trailing_repeats(audio_path=temp_audio_path)
 
             # 保存字幕文件（根据配置的输出格式）
             output_path = Path(self.task.output_path)

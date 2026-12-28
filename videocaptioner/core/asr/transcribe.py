@@ -200,7 +200,7 @@ def transcribe(
     asr_data = asr.run(callback=run_callback)
 
     # 片尾静音里 Whisper 可能重复前面几句，先去掉再优化时间轴
-    asr_data.drop_trailing_repeats()
+    asr_data.drop_trailing_repeats(audio_path=audio_path)
 
     # 保留识别器给出的原始边界，后续统一根据真实静音收紧。
     # 这里不能把相邻字幕边界推到中间，否则会造成上一句拖尾、下一句提前。
