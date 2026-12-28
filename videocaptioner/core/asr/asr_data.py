@@ -671,7 +671,7 @@ class ASRData:
 
         1. 末尾连续一段字幕前面有一个 >= min_gap_ms 的停顿；
         2. 末尾这一段每一句都能在更早的字幕里找到相似内容；
-        3. 单句重复要求更高的相似度和足够长度，避免误删正常的重复台词
+        3. 单句重复要求更高的相似度和至少 3 个字符，避免误删正常的重复台词
            （例如两声“No!”）；多句重复沿用较低的相似度阈值。
         """
         if self.is_word_timestamp() or len(self.segments) < 2:
@@ -692,29 +692,28 @@ class ASRData:
                 return True
             return difflib.SequenceMatcher(None, left, right).ratio() >= threshold
 
-        # 找最长的“片尾连续重复串”：从某个停顿后的第一句开始，直到最后一句，
-        # 每一句都能在它之前的字幕里找到对应内容。单句重复也纳入，但使用更严格
-        # 的相似度和最短文本限制，避免把正常的短台词误判为幻觉。
+        # 取最后一个长停顿之后的片尾作为候选，避免把正常出现过的重复段落
+        # 从更早的位置误删。候选里的每一句都要能在它之前找到对应内容。
         split_at = -1
-        for s in range(1, n):
+        for s in range(n - 1, 0, -1):
             gap = self.segments[s].start_time - self.segments[s - 1].end_time
-            if gap < min_gap_ms:
-                continue
-            tail = texts[s:]
-            if len(tail) < max(1, min_count):
-                continue
-            earlier = texts[:s]
-            threshold = single_similarity if len(tail) == 1 else similarity
-            if len(tail) == 1 and len(tail[0]) < 4:
-                continue
-            if all(
-                any(similar(text, old, threshold) for old in earlier)
-                for text in tail
-            ):
+            if gap >= min_gap_ms:
                 split_at = s
                 break
-
         if split_at < 0:
+            return self
+
+        tail = texts[split_at:]
+        if len(tail) < max(1, min_count):
+            return self
+        if len(tail) == 1 and len(tail[0]) < 3:
+            return self
+        earlier = texts[:split_at]
+        threshold = single_similarity if len(tail) == 1 else similarity
+        if not all(
+            any(similar(text, old, threshold) for old in earlier)
+            for text in tail
+        ):
             return self
 
         removed = len(self.segments) - split_at
