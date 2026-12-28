@@ -659,52 +659,70 @@ class ASRData:
 
     def drop_trailing_repeats(
         self,
-        min_gap_ms: int = 2000,
-        min_count: int = 2,
+        min_gap_ms: int = 1000,
+        min_count: int = 1,
         similarity: float = 0.65,
+        single_similarity: float = 0.82,
     ) -> "ASRData":
         """去掉结尾静音里重复前文的幻觉字幕。
 
-        Whisper 在片尾没有对白时，偶尔会把前面几句再“说”一遍，
+        Whisper 在片尾没有对白时，偶尔会把前面一句或几句再“说”一遍，
         时间戳落在最后的静音里。判断条件：
 
-        1. 最后一段前面有一个 >= min_gap_ms 的停顿；
-        2. 停顿后的每一句都能在更早的字幕里找到高度相似的句子；
-        3. 至少 min_count 句，避免误删正常的重复台词（例如两声“No!”）。
+        1. 末尾连续一段字幕前面有一个 >= min_gap_ms 的停顿；
+        2. 末尾这一段每一句都能在更早的字幕里找到相似内容；
+        3. 单句重复要求更高的相似度和足够长度，避免误删正常的重复台词
+           （例如两声“No!”）；多句重复沿用较低的相似度阈值。
         """
-        if self.is_word_timestamp() or len(self.segments) < min_count + 1:
+        if self.is_word_timestamp() or len(self.segments) < 2:
             return self
 
         self.segments.sort(key=lambda s: s.start_time)
 
-        # 找最后一个长停顿的位置
-        split_at = -1
-        for i in range(1, len(self.segments)):
-            gap = self.segments[i].start_time - self.segments[i - 1].end_time
-            if gap >= min_gap_ms:
-                split_at = i
-        if split_at < 0 or len(self.segments) - split_at < min_count:
-            return self
-
         def norm(text: str) -> str:
             return re.sub(r"[\W_]+", "", (text or "").lower())
 
-        earlier = [norm(seg.text) for seg in self.segments[:split_at]]
-        earlier = [t for t in earlier if t]
-        if not earlier:
+        texts = [norm(seg.text) for seg in self.segments]
+        n = len(texts)
+
+        def similar(left: str, right: str, threshold: float) -> bool:
+            if not left or not right:
+                return False
+            if left == right:
+                return True
+            return difflib.SequenceMatcher(None, left, right).ratio() >= threshold
+
+        # 找最长的“片尾连续重复串”：从某个停顿后的第一句开始，直到最后一句，
+        # 每一句都能在它之前的字幕里找到对应内容。单句重复也纳入，但使用更严格
+        # 的相似度和最短文本限制，避免把正常的短台词误判为幻觉。
+        split_at = -1
+        for s in range(1, n):
+            gap = self.segments[s].start_time - self.segments[s - 1].end_time
+            if gap < min_gap_ms:
+                continue
+            tail = texts[s:]
+            if len(tail) < max(1, min_count):
+                continue
+            earlier = texts[:s]
+            threshold = single_similarity if len(tail) == 1 else similarity
+            if len(tail) == 1 and len(tail[0]) < 4:
+                continue
+            if all(
+                any(similar(text, old, threshold) for old in earlier)
+                for text in tail
+            ):
+                split_at = s
+                break
+
+        if split_at < 0:
             return self
 
-        for seg in self.segments[split_at:]:
-            text = norm(seg.text)
-            if not text:
-                return self
-            if not any(
-                difflib.SequenceMatcher(None, text, old).ratio() >= similarity
-                for old in earlier
-            ):
-                return self
-
-        # 整段都是前面出现过的内容，删掉
+        removed = len(self.segments) - split_at
+        logger.info(
+            "片尾重复字幕：删除末尾 %d 条（%.1f 秒）",
+            removed,
+            (self.segments[split_at].start_time - self.segments[split_at - 1].end_time) / 1000.0,
+        )
         self.segments = self.segments[:split_at]
         return self
 
