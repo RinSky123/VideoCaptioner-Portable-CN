@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sys
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -448,6 +449,7 @@ class _LineBreakEngine:
 
 
 _ENGINE: Optional[_LineBreakEngine] = None
+_ENGINE_LOCK = threading.Lock()
 
 
 def _get_engine() -> Optional[_LineBreakEngine]:
@@ -456,11 +458,14 @@ def _get_engine() -> Optional[_LineBreakEngine]:
         return _ENGINE
     if not model_available():
         return None
-    try:
-        _ENGINE = _LineBreakEngine()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("加载断行模型失败：%s", exc)
-        _ENGINE = None
+    with _ENGINE_LOCK:
+        if _ENGINE is not None:
+            return _ENGINE
+        try:
+            _ENGINE = _LineBreakEngine()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("加载断行模型失败：%s", exc)
+            _ENGINE = None
     return _ENGINE
 
 
@@ -521,6 +526,37 @@ def _fallback_split(text: str, max_words: int) -> List[str]:
                 if chunk:
                     fixed.append(chunk)
     return fixed or [text]
+
+
+def split_text_by_semantics(text: str, max_words: int) -> List[str]:
+    """把一段可能超长的文本按语义断点拆成多条字幕。
+
+    与 ``split_subtitles_by_semantics`` 共用随程序附带的本地断行小模型；
+    模型不可用、语言不支持或推理失败时退回本地规则切分。
+    """
+    text = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    max_words = max(2, int(max_words or 12))
+    if not text:
+        return []
+    if count_words(text) <= max_words:
+        return [text]
+
+    engine = _get_engine() if model_available() else None
+    if engine is not None:
+        lang = _guess_language(text)
+        if _model_supports_text(text, lang):
+            try:
+                if len(engine.tokenize_units(text)) <= _MAX_SEQ_LEN - 2:
+                    pieces = engine.split_batch([text], max_words)[0]
+                    if (
+                        len(pieces) > 1
+                        and all(piece.strip() for piece in pieces)
+                        and all(count_words(piece) <= max_words for piece in pieces)
+                    ):
+                        return pieces
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("断行模型推理失败，改用规则：%s", exc)
+    return _fallback_split(text, max_words)
 
 
 def split_subtitles_by_semantics(

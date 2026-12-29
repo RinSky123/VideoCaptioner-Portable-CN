@@ -1,3 +1,4 @@
+from PyQt5.QtCore import QTimer
 from qfluentwidgets import (
     BodyLabel,
     ComboBoxSettingCard,
@@ -6,7 +7,10 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import FluentIcon as FIF
 
-from videocaptioner.core.entities import SubtitleSplitTypeEnum
+from videocaptioner.core.entities import (
+    SubtitleSplitEngineEnum,
+    SubtitleSplitTypeEnum,
+)
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.components.SpinBoxSettingCard import SpinBoxSettingCard
 
@@ -22,7 +26,7 @@ class SubtitleSettingDialog(MessageBoxBase):
         self.split_card = SwitchSettingCard(
             FIF.ALIGNMENT,
             self.tr("字幕分割"),
-            self.tr("字幕是否使用大语言模型进行智能断句"),
+            self.tr("开启后按所选引擎重新分句；关闭时按转录原句翻译"),
             cfg.need_split,
             self,
         )
@@ -34,6 +38,19 @@ class SubtitleSettingDialog(MessageBoxBase):
             self.tr("字幕分割类型"),
             self.tr("根据句子或者根据语义对字幕进行断句"),
             [t.value for t in SubtitleSplitTypeEnum],
+            self,
+        )
+
+        # 断句引擎：大模型 / 本地语义小模型
+        self.split_engine_card = ComboBoxSettingCard(
+            cfg.split_engine,
+            FIF.SETTING,
+            self.tr("断句引擎"),
+            self.tr(
+                "大模型断句需要配置 LLM（公益模型模式自动用本地语义）；"
+                "本地语义断句使用随程序附带的小模型，无需联网"
+            ),
+            [e.value for e in SubtitleSplitEngineEnum],
             self,
         )
 
@@ -71,11 +88,22 @@ class SubtitleSettingDialog(MessageBoxBase):
         self.viewLayout.addWidget(self.titleLabel)
         self.viewLayout.addWidget(self.split_card)
         self.viewLayout.addWidget(self.split_type_card)
+        self.viewLayout.addWidget(self.split_engine_card)
         self.viewLayout.addWidget(self.max_line_length_card)
         self.viewLayout.addWidget(self.speaker_gap_card)
         self.viewLayout.addWidget(self.remove_punctuation_card)
         # 设置间距
         self.viewLayout.setSpacing(10)
+
+        self._split_dependent_cards = [
+            self.split_type_card,
+            self.split_engine_card,
+            self.max_line_length_card,
+            self.speaker_gap_card,
+            self.remove_punctuation_card,
+        ]
+        self.split_card.checkedChanged.connect(self._on_split_toggled)
+        self._on_split_toggled(bool(cfg.need_split.value), resize=False)
 
         # 设置窗口标题和宽度
         self.setWindowTitle(self.tr("字幕设置"))
@@ -84,3 +112,12 @@ class SubtitleSettingDialog(MessageBoxBase):
         # 只显示取消按钮
         self.yesButton.hide()
         self.cancelButton.setText(self.tr("关闭"))
+
+    def _on_split_toggled(self, checked: bool, resize: bool = True):
+        """字幕分割关闭时整组隐藏附属设置，避免误以为仍然生效。"""
+        for card in self._split_dependent_cards:
+            card.setVisible(bool(checked))
+        if resize:
+            self.viewLayout.invalidate()
+            self.adjustSize()
+            QTimer.singleShot(0, self.adjustSize)

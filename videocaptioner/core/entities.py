@@ -175,6 +175,13 @@ class SubtitleSplitTypeEnum(Enum):
         return "split/sentence" if self is SubtitleSplitTypeEnum.SENTENCE else "split/semantic"
 
 
+class SubtitleSplitEngineEnum(Enum):
+    """字幕分割使用的断句引擎"""
+
+    LLM = "大模型断句"
+    LOCAL = "本地语义断句"
+
+
 class SubtitleRenderModeEnum(Enum):
     """字幕渲染模式"""
 
@@ -668,6 +675,8 @@ class SubtitleConfig:
     custom_prompt_text: Optional[str] = None
     # 分割类型：句子分段（一句一条）/ 语义分段
     split_type: SubtitleSplitTypeEnum = SubtitleSplitTypeEnum.SENTENCE
+    # 断句引擎：大模型 / 随程序附带的本地语义断句小模型
+    split_engine: SubtitleSplitEngineEnum = SubtitleSplitEngineEnum.LOCAL
     # 断句停顿阈值（毫秒）：停顿达到它就另起一条字幕（不管是不是同一个人）
     speaker_gap_ms: int = 500
     # 是否删除字幕末尾的中文标点
@@ -689,8 +698,12 @@ class SubtitleConfig:
 
         if self.need_split:
             lines.append("Split: Yes")
+            engine = getattr(self.split_engine, "value", self.split_engine)
+            lines.append(f"  Engine: {engine}")
             lines.append(f"  Max Words (CJK): {self.max_word_count_cjk}")
             lines.append(f"  Max Words (English): {self.max_word_count_english}")
+            lines.append(f"  Pause Split (ms): {self.speaker_gap_ms}")
+            lines.append(f"  Remove Punctuation: {self.remove_punctuation}")
 
         if self.need_optimize:
             lines.append("Optimize: Yes")

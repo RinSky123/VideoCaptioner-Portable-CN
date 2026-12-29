@@ -9,6 +9,7 @@ from videocaptioner.core.entities import (
     SubtitleConfig,
     SubtitleLayoutEnum,
     SubtitleProcessData,
+    SubtitleSplitEngineEnum,
     SubtitleTask,
     TranslatorServiceEnum,
 )
@@ -158,12 +159,8 @@ class SubtitleThread(QThread):
             # 时间轴已在转录阶段处理完毕，这里不再做音频停顿分析/时间轴修正。
             # 单独翻译和一键任务共用同一套字幕处理流程与字幕面板设置。
 
-            # 是否要做断句：
-            # - 用户开了「字幕分割」→ 做（走大模型）
-            # - 字幕本身是词级时间戳 → 必须合并成句
-            # - 单条字幕明显超出字数上限 → 也要断开。
-            #   日文/韩文等没有空格的语言，ASR 经常返回十几秒的整段话，
-            #   不强制断句就会几句并成一条。
+            # 是否要做断句：只由「字幕分割」开关决定。
+            # 开关关闭时完全跳过分割、规范化和去标点，按转录原句逐条翻译。
             should_split = self._should_split(subtitle_config, asr_data)
 
             # 1. 拆成词级时间戳（没有词级信息时按字符估算）
@@ -177,22 +174,24 @@ class SubtitleThread(QThread):
                 subtitle_config = self._setup_llm_config()
 
             # 2. 重新断句
-            if should_split and asr_data.is_word_timestamp():
+            if should_split:
                 update_stage("split")
                 self.progress.emit(5, self.tr("字幕断句..."))
                 logger.info("正在字幕断句...")
+                split_engine = (
+                    SubtitleSplitEngineEnum.LOCAL
+                    if subtitle_config.offline_mode
+                    else subtitle_config.split_engine
+                )
                 splitter = SubtitleSplitter(
                     thread_num=subtitle_config.thread_num,
                     model=subtitle_config.llm_model,
                     max_word_count_cjk=subtitle_config.max_word_count_cjk,
                     max_word_count_english=subtitle_config.max_word_count_english,
-                    # 没开「字幕分割」时不调用大模型，只用本地规则断句
-                    rules_only=(
-                        subtitle_config.offline_mode
-                        or not subtitle_config.need_split
-                    ),
+                    rules_only=False,
                     split_type=subtitle_config.split_type,
                     speaker_gap_ms=subtitle_config.speaker_gap_ms,
+                    split_engine=split_engine,
                 )
                 asr_data = splitter.split_subtitle(asr_data)
                 self.update_all.emit(asr_data.to_json())
@@ -234,7 +233,11 @@ class SubtitleThread(QThread):
                     asr_data = normalized
                 # 还要翻译时保留标点，翻译阶段需要靠句末标点判断句子边界；
                 # 翻译完成后再统一去标点。
-                if subtitle_config.remove_punctuation and not subtitle_config.need_translate:
+                if (
+                    subtitle_config.need_split
+                    and subtitle_config.remove_punctuation
+                    and not subtitle_config.need_translate
+                ):
                     asr_data.remove_punctuation()
                 self.update_all.emit(asr_data.to_json())
             self.cancel_token.check()
@@ -262,8 +265,8 @@ class SubtitleThread(QThread):
                 translated = translator.translate_subtitle(asr_data)
                 asr_data = translated
 
-                # 移除末尾标点符号（可在字幕设置里关掉）
-                if subtitle_config.remove_punctuation:
+                # 移除末尾标点符号（仅开启字幕分割时生效）
+                if subtitle_config.need_split and subtitle_config.remove_punctuation:
                     self._safe_step("去除末尾标点", asr_data.remove_punctuation)
                 self.update_all.emit(asr_data.to_json())
 
@@ -425,21 +428,15 @@ class SubtitleThread(QThread):
 
     @staticmethod
     def _should_split(subtitle_config: SubtitleConfig, asr_data: ASRData) -> bool:
-        """判断是否需要断句。
-
-        开关关闭时不做任何断句/合并处理；唯一的例外是词级时间戳：
-        不合并就是一条字幕一个词，没法正常显示。
-        """
-        if subtitle_config.need_split:
-            return True
-        return asr_data.is_word_timestamp()
+        """判断是否需要断句：只看用户是否打开了「字幕分割」。"""
+        return bool(subtitle_config.need_split)
 
     @staticmethod
     def _maybe_normalize(
         subtitle_config: SubtitleConfig, asr_data: ASRData
     ) -> ASRData:
         """按需整理成一句一条；关闭断句时原样返回。"""
-        if not subtitle_config.need_split and not asr_data.is_word_timestamp():
+        if not subtitle_config.need_split:
             return asr_data
         return normalize_sentences(
             asr_data,
@@ -448,13 +445,16 @@ class SubtitleThread(QThread):
         )
 
     def need_llm(self, subtitle_config: SubtitleConfig, asr_data: ASRData):
-        # 公益模型没有 API Key，字词级断句改用规则实现
+        # 公益模型没有 API Key，断句使用本地语义小模型
         if subtitle_config.offline_mode:
             return False
 
         return (
             subtitle_config.need_optimize
-            or (subtitle_config.need_split and asr_data.is_word_timestamp())
+            or (
+                subtitle_config.need_split
+                and subtitle_config.split_engine == SubtitleSplitEngineEnum.LLM
+            )
             or (
                 subtitle_config.need_translate
                 and subtitle_config.translator_service

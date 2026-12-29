@@ -4,7 +4,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Union
 
 from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
-from videocaptioner.core.entities import SubtitleSplitTypeEnum
+from videocaptioner.core.entities import (
+    SubtitleSplitEngineEnum,
+    SubtitleSplitTypeEnum,
+)
 from videocaptioner.core.split.split_by_llm import split_by_llm
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.text_utils import (
@@ -175,6 +178,7 @@ class SubtitleSplitter:
         rules_only: bool = False,
         split_type=SubtitleSplitTypeEnum.SENTENCE,
         speaker_gap_ms: int = PAUSE_SPLIT_MS,
+        split_engine=None,
     ):
         """初始化分割器
 
@@ -187,6 +191,7 @@ class SubtitleSplitter:
             split_type: 句子分段 / 语义分段
             speaker_gap_ms: 断句停顿阈值（毫秒）。停顿达到这个时长就另起
                 一条字幕，不论是一个人在停顿换气，还是两个人在对话。
+            split_engine: 断句引擎：大模型 / 本地语义断句小模型
         """
         self.thread_num = thread_num
         self.model = model
@@ -195,6 +200,7 @@ class SubtitleSplitter:
         # 无 API 场景（公益模型）只用规则断句，不发起 LLM 请求
         self.rules_only = rules_only
         self.split_type = split_type or SubtitleSplitTypeEnum.SENTENCE
+        self.split_engine = split_engine or SubtitleSplitEngineEnum.LLM
         # 停顿达到这个时长就一定断开，不管字数够不够、是不是同一个人
         self.speaker_gap_ms = max(int(speaker_gap_ms or PAUSE_SPLIT_MS), 1)
         self.is_running = True
@@ -362,6 +368,8 @@ class SubtitleSplitter:
             return []
         if self.rules_only:
             return self._process_by_rules(asr_data_part.segments)
+        if self.split_engine == SubtitleSplitEngineEnum.LOCAL:
+            return self._process_by_semantics(asr_data_part.segments)
         try:
             return self._process_by_llm(asr_data_part.segments)
         except Exception as e:
@@ -419,6 +427,121 @@ class SubtitleSplitter:
             result_segments.extend(self._merge_block_by_length(group))
 
         return result_segments
+
+    def _process_by_semantics(
+        self, segments: List[ASRDataSeg]
+    ) -> List[ASRDataSeg]:
+        """使用本地语义小模型断句，不依赖大模型 API。"""
+        logger.debug("Local semantic split segments: %d", len(segments))
+        segment_groups = self._group_by_time_gaps(
+            segments, max_gap=self.speaker_gap_ms, check_large_gaps=True
+        )
+        result_segments: List[ASRDataSeg] = []
+        for group in segment_groups:
+            for block in self._split_by_sentence_end(group):
+                result_segments.extend(self._split_block_by_semantics(block))
+        result_segments.sort(key=lambda seg: seg.start_time)
+        return result_segments
+
+    def _split_block_by_semantics(
+        self, segments: List[ASRDataSeg]
+    ) -> List[ASRDataSeg]:
+        """同一连续语音块：短句整条保留，超长句用语义小模型找断点。"""
+        if not segments:
+            return []
+        merged_text = "".join(seg.text for seg in segments).strip()
+        if not merged_text:
+            return []
+        max_word_count = (
+            self.max_word_count_cjk
+            if is_mainly_cjk(merged_text)
+            else self.max_word_count_english
+        )
+        if count_words(merged_text) <= max_word_count or len(segments) < 2:
+            return [
+                ASRDataSeg(
+                    merged_text,
+                    segments[0].start_time,
+                    segments[-1].end_time,
+                )
+            ]
+        try:
+            from videocaptioner.core.utils.semantic_split import (
+                split_text_by_semantics,
+            )
+
+            pieces = split_text_by_semantics(merged_text, max_word_count)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("本地语义断句失败，退回规则断句：%s", exc)
+            pieces = []
+        if not pieces or len(pieces) < 2:
+            return self._pack_block_by_length(segments)
+        aligned = self._merge_semantic_pieces(segments, pieces)
+        if aligned is None:
+            logger.warning("语义断点无法对齐时间戳，退回规则断句")
+            return self._pack_block_by_length(segments)
+        return aligned
+
+    @staticmethod
+    def _merge_semantic_pieces(
+        segments: List[ASRDataSeg], pieces: List[str]
+    ) -> List[ASRDataSeg] | None:
+        """把语义断句结果按字符位置映射回词级时间戳。"""
+        full = "".join(seg.text for seg in segments)
+        non_ws = [i for i, ch in enumerate(full) if not ch.isspace()]
+        compact = "".join(full[i] for i in non_ws)
+        if not compact:
+            return None
+        cursor = 0
+        ranges = []
+        for piece in pieces[:-1]:
+            needle = "".join((piece or "").split())
+            if not needle:
+                return None
+            if not compact.startswith(needle, cursor):
+                return None
+            cursor += len(needle)
+            ranges.append((non_ws[cursor - len(needle)], non_ws[cursor - 1] + 1))
+        last = "".join((pieces[-1] or "").split())
+        if not last or compact[cursor:] != last:
+            return None
+        last_start = non_ws[cursor] if cursor < len(non_ws) else len(full)
+        ranges.append((last_start, len(full)))
+
+        offset = 0
+        assigned: List[List[int]] = [[] for _ in pieces]
+        for index, seg in enumerate(segments):
+            text = seg.text or ""
+            start = offset
+            end = offset + len(text)
+            offset = end
+            content = text.strip()
+            if not content:
+                continue
+            left = start + (len(text) - len(text.lstrip()))
+            right = end - (len(text) - len(text.rstrip()))
+            center = (left + right) / 2.0
+            found = None
+            for k, (a, b) in enumerate(ranges):
+                if a <= center < b or (k == len(ranges) - 1 and center >= a):
+                    found = k
+                    break
+            if found is None:
+                return None
+            assigned[found].append(index)
+        if any(not group for group in assigned):
+            return None
+
+        result = []
+        for piece, indexes in zip(pieces, assigned):
+            chosen = [segments[i] for i in indexes]
+            text = "".join(seg.text for seg in chosen).strip()
+            if not text:
+                return None
+            result.append(
+                ASRDataSeg(text, chosen[0].start_time, chosen[-1].end_time)
+            )
+        return result
 
     def _group_by_time_gaps(
         self,

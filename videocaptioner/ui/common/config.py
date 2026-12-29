@@ -25,6 +25,7 @@ from videocaptioner.core.entities import (
     LLMServiceEnum,
     SubtitleLayoutEnum,
     SubtitleRenderModeEnum,
+    SubtitleSplitEngineEnum,
     SubtitleSplitTypeEnum,
     TranscribeLanguageEnum,
     TranscribeModelEnum,
@@ -309,6 +310,14 @@ class Config(QConfig):
         SubtitleSplitTypeEnum.SENTENCE,
         OptionsValidator(SubtitleSplitTypeEnum),
         EnumSerializer(SubtitleSplitTypeEnum),
+    )
+    # 断句引擎：本地语义小模型默认可用，不需要配置大模型
+    split_engine = OptionsConfigItem(
+        "Subtitle",
+        "SplitEngine",
+        SubtitleSplitEngineEnum.LOCAL,
+        OptionsValidator(SubtitleSplitEngineEnum),
+        EnumSerializer(SubtitleSplitEngineEnum),
     )
     # 是否去掉字幕末尾的标点
     remove_punctuation = ConfigItem(

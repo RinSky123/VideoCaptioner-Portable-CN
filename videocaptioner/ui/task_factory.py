@@ -11,6 +11,7 @@ from videocaptioner.core.entities import (
     TranscribeLanguageEnum,
     SubtitleConfig,
     SubtitleRenderModeEnum,
+    SubtitleSplitEngineEnum,
     SubtitleTask,
     SynthesisConfig,
     SynthesisTask,
@@ -123,10 +124,9 @@ class TaskFactory:
 
         # 构建输出路径
         if need_next_task:
-            # 总是请求词级时间戳：断句需要真实的停顿位置。
-            # 否则日文等语言的整段话里，两个人说话之间的停顿
-            # 在句子级时间戳里根本看不到，怎么调阈值都分不开。
-            need_word_time_stamp = True
+            # 只有开启「字幕分割」时才需要词级时间戳；
+            # 关闭时让转录阶段直接输出自然句子，后续按原句翻译，不再重新切分。
+            need_word_time_stamp = bool(cfg.need_split.value)
             output_path = str(
                 Path(cfg.work_dir.value)
                 / file_name
@@ -247,6 +247,7 @@ class TaskFactory:
             llm_model = ""
 
         # 公益模型下不发任何 LLM 请求：翻译走免费接口，关闭需要大模型的步骤
+        split_engine = cfg.split_engine.value
         if public_free_mode:
             translator_service = cfg.translator_service.value
             if translator_service not in (
@@ -254,6 +255,8 @@ class TaskFactory:
                 TranslatorServiceEnum.GOOGLE,
             ):
                 translator_service = TranslatorServiceEnum.GOOGLE
+            # 公益模型没有可用的 LLM，断句自动使用随程序附带的本地语义小模型
+            split_engine = SubtitleSplitEngineEnum.LOCAL
             need_optimize = False
             need_reflect = False
         else:
@@ -284,6 +287,7 @@ class TaskFactory:
             max_word_count_english=cfg.max_line_length.value,
             need_split=cfg.need_split.value,
             split_type=cfg.split_type.value,
+            split_engine=split_engine,
             speaker_gap_ms=cfg.speaker_gap_ms.value,
             remove_punctuation=cfg.remove_punctuation.value,
             # 字幕翻译
