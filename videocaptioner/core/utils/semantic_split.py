@@ -34,6 +34,7 @@ _MAX_SEQ_LEN = 158  # 给 [CLS]/[SEP] 留位置，模型训练上限 160
 _GRID = [i / 20.0 for i in range(21)]
 _CUT_PENALTY = 3.0
 _BATCH_SIZE = 8
+MIN_PIECE_WORDS = 3  # 断句后每条至少保留的词数（CJK 按字，标点不计）
 
 
 @dataclass
@@ -371,10 +372,10 @@ class _LineBreakEngine:
                 words += unit_counts[j - 1]
                 if words > max_words:
                     break
-                # 不能把纯标点拆成一条字幕
-                if words <= 0:
-                    continue
+                # 每段至少 3 个词；不够 3 个词时强制不切，也不产生未切惩罚
                 if j < n:
+                    if words < MIN_PIECE_WORDS:
+                        continue
                     gi = gap_index(words)
                     p = float(probs[j - 1, gi])
                     penalty = 0.0
@@ -400,6 +401,8 @@ class _LineBreakEngine:
                     # 如果这里不断开，就要付出「模型认为该断却没断」的代价
                     no_cut_cost += -math.log(1.0 - p + eps)
                 else:
+                    if words < MIN_PIECE_WORDS:
+                        continue
                     final_cost = dp[i] + no_cut_cost
                     if final_cost < dp[n]:
                         dp[n] = final_cost
@@ -421,7 +424,12 @@ class _LineBreakEngine:
         for cut in cuts + [n - 1]:
             pieces.append(self.join_units(units[start: cut + 1]).strip())
             start = cut + 1
-        return [p for p in pieces if p]
+        pieces = [p for p in pieces if p]
+        if len(pieces) > 1 and any(
+            count_words(piece) < MIN_PIECE_WORDS for piece in pieces
+        ):
+            return [item["text"]]
+        return pieces
 
     def split_batch(self, texts: List[str], max_words: int) -> List[List[str]]:
         """对一批超长字幕做语义拆分（每批一次编码）。"""
@@ -441,9 +449,7 @@ class _LineBreakEngine:
         probs_list = self._batch_probs(items)
         for idx, item, probs in zip(valid_indexes, items, probs_list):
             pieces = self._dp_pieces(item, probs)
-            if (len(pieces) > 1 and all(
-                count_words(piece) <= max_words for piece in pieces
-            )):
+            if _pieces_valid(pieces, max_words):
                 results[idx] = pieces
         return results
 
@@ -503,29 +509,40 @@ def _model_supports_text(text: str, lang: str) -> bool:
     return (lang or "").lower() == "en"
 
 
+def _pieces_valid(
+    pieces: List[str], max_words: int, *, require_multiple: bool = True
+) -> bool:
+    if require_multiple and len(pieces) < 2:
+        return False
+    return all(
+        piece.strip()
+        and MIN_PIECE_WORDS <= count_words(piece) <= max_words
+        for piece in pieces
+    )
+
+
 def _fallback_split(text: str, max_words: int) -> List[str]:
-    pieces = _split_long_text(text, max_words, max_words) or [text]
-    fixed: List[str] = []
-    for piece in pieces:
-        piece = piece.strip()
-        if not piece:
-            continue
-        if count_words(piece) <= max_words:
-            fixed.append(piece)
-            continue
-        # 规则拆分仍超长时，按词/字硬切
-        if any("一" <= c <= "鿿" for c in piece):
-            for start in range(0, len(piece), max_words):
-                chunk = piece[start: start + max_words].strip()
-                if chunk:
-                    fixed.append(chunk)
-        else:
-            words = piece.split()
-            for start in range(0, len(words), max_words):
-                chunk = " ".join(words[start: start + max_words]).strip()
-                if chunk:
-                    fixed.append(chunk)
-    return fixed or [text]
+    text = (text or "").strip()
+    max_words = max(MIN_PIECE_WORDS, int(max_words or 12))
+    total = count_words(text)
+    if not text:
+        return []
+    if total <= max_words or total < MIN_PIECE_WORDS * 2:
+        return [text]
+    raw = _split_long_text(text, max_words, max_words) or [text]
+    pieces = [piece.strip() for piece in raw if piece and piece.strip()]
+    if _pieces_valid(pieces, max_words):
+        return pieces
+    # 规则拆分没有满足「每段至少 3 个词」时，按等权重新尝试；
+    # 如果词数根本不够拆成两段 3 个词，就保持原句不拆。
+    min_n = max(2, (total + max_words - 1) // max_words)
+    max_n = total // MIN_PIECE_WORDS
+    for n in range(min_n, max_n + 1):
+        parts = split_text_by_weights(text, [1] * n)
+        parts = [part.strip() for part in parts if part and part.strip()]
+        if len(parts) == n and _pieces_valid(parts, max_words):
+            return parts
+    return [text]
 
 
 def split_text_by_semantics(text: str, max_words: int) -> List[str]:
@@ -535,7 +552,7 @@ def split_text_by_semantics(text: str, max_words: int) -> List[str]:
     模型不可用、语言不支持或推理失败时退回本地规则切分。
     """
     text = (text or "").replace("\r", " ").replace("\n", " ").strip()
-    max_words = max(2, int(max_words or 12))
+    max_words = max(MIN_PIECE_WORDS, int(max_words or 12))
     if not text:
         return []
     if count_words(text) <= max_words:
@@ -548,11 +565,7 @@ def split_text_by_semantics(text: str, max_words: int) -> List[str]:
             try:
                 if len(engine.tokenize_units(text)) <= _MAX_SEQ_LEN - 2:
                     pieces = engine.split_batch([text], max_words)[0]
-                    if (
-                        len(pieces) > 1
-                        and all(piece.strip() for piece in pieces)
-                        and all(count_words(piece) <= max_words for piece in pieces)
-                    ):
+                    if _pieces_valid(pieces, max_words):
                         return pieces
             except Exception as exc:  # noqa: BLE001
                 logger.warning("断行模型推理失败，改用规则：%s", exc)
@@ -567,7 +580,7 @@ def split_subtitles_by_semantics(
 ) -> SemanticSplitResult:
     """把词数超过 max_words 的字幕按语义拆成多条。"""
     result = SemanticSplitResult()
-    max_words = max(2, int(max_words or 12))
+    max_words = max(MIN_PIECE_WORDS, int(max_words or 12))
     targets: List[int] = []
     for idx, seg in enumerate(segments):
         text = (seg.text or "").replace("\r", " ").replace("\n", " ").strip()
@@ -617,7 +630,7 @@ def split_subtitles_by_semantics(
                 _fallback_split(t, max_words) for t in batch_texts
             ]
         for row, pieces in zip(batch_rows, split_results):
-            if len(pieces) > 1:
+            if _pieces_valid(pieces, max_words):
                 result.pieces[row] = pieces
                 result.model_rows += 1
         processed += len(batch_rows)
@@ -634,7 +647,7 @@ def split_subtitles_by_semantics(
             return result
         text = (segments[row].text or "").replace("\r", " ").replace("\n", " ").strip()
         pieces = _fallback_split(text, max_words)
-        if len(pieces) > 1:
+        if _pieces_valid(pieces, max_words):
             result.pieces[row] = pieces
             result.fallback_rows += 1
         processed += 1

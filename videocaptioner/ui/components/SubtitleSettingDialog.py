@@ -47,8 +47,7 @@ class SubtitleSettingDialog(MessageBoxBase):
             FIF.SETTING,
             self.tr("断句引擎"),
             self.tr(
-                "大模型断句需要配置 LLM（公益模型模式自动用本地语义）；"
-                "本地语义断句使用随程序附带的小模型，无需联网"
+                "大模型需配置 LLM；本地语义离线可用；每条至少保留 3 个词（中文按字）"
             ),
             [e.value for e in SubtitleSplitEngineEnum],
             self,

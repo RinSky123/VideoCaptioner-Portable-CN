@@ -13,9 +13,11 @@
 import hashlib
 import json
 import math
+import os
 import pickle
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -119,6 +121,7 @@ from videocaptioner.core.utils.timeline_align import (
     models_available,
 )
 from videocaptioner.core.utils.semantic_split import (
+    MIN_PIECE_WORDS,
     model_available as semantic_split_model_available,
     split_subtitles_by_semantics,
     split_translation_by_weights,
@@ -1510,6 +1513,7 @@ class WaveformWidget(QWidget):
     interactionStarted = pyqtSignal()
     blockMoveStarted = pyqtSignal(int)
     selectionChanged = pyqtSignal(list)
+    rangeSelected = pyqtSignal(int, int)
 
     MIN_SPAN_MS = 3000
     MAX_SPAN_MS = 180000
@@ -1533,6 +1537,12 @@ class WaveformWidget(QWidget):
         self._box_selecting = False
         self._box_start = QPoint()
         self._box_end = QPoint()
+        # 局部重转录：框选时间范围
+        self._range_select_mode = False
+        self._range_selecting = False
+        self._range_anchor_ms = 0
+        self._range_current_ms = 0
+        self._retranscribe_range = None
         # 播放头模式：固定居中（默认）/ 跟随播放从左走到右再翻页
         self._fixed_playhead = True
         self._view_start_ms = 0
@@ -1634,6 +1644,29 @@ class WaveformWidget(QWidget):
 
     def selected_indices(self) -> List[int]:
         return list(self._selected)
+
+    def set_range_select_mode(self, enabled: bool, clear_range: bool = True):
+        enabled = bool(enabled)
+        self._range_select_mode = enabled
+        if not enabled:
+            self._range_selecting = False
+            if clear_range:
+                self._retranscribe_range = None
+        self.setCursor(Qt.CrossCursor if enabled else Qt.PointingHandCursor)
+        self.update()
+
+    def is_range_select_mode(self) -> bool:
+        return self._range_select_mode
+
+    def set_retranscribe_range(self, start_ms: int, end_ms: int):
+        start_ms, end_ms = sorted((max(0, int(start_ms)), max(0, int(end_ms))))
+        self._retranscribe_range = (start_ms, end_ms)
+        self.update()
+
+    def clear_retranscribe_range(self):
+        self._retranscribe_range = None
+        self._range_selecting = False
+        self.update()
 
     def set_multitrack(self, enabled: bool):
         enabled = bool(enabled)
@@ -2077,6 +2110,27 @@ class WaveformWidget(QWidget):
         painter.setPen(QPen(QColor("#FF7A45"), 2))
         painter.drawLine(x, 0, x, rect.height())
 
+        # 局部重转录的时间选区
+        range_pair = None
+        if self._range_selecting:
+            range_pair = sorted(
+                (self._range_anchor_ms, self._range_current_ms)
+            )
+        elif self._retranscribe_range is not None:
+            range_pair = self._retranscribe_range
+        if range_pair is not None and range_pair[1] > range_pair[0]:
+            rs, re = range_pair
+            rx0 = max(0, self._x(rs))
+            rx1 = min(rect.width(), self._x(re))
+            if rx1 > rx0:
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(40, 240, 139, 32))
+                painter.drawRect(QRectF(rx0, 0, rx1 - rx0, rect.height()))
+                painter.setPen(QPen(QColor("#28F08B"), 1, Qt.DashLine))
+                painter.drawLine(rx0, 0, rx0, rect.height())
+                painter.drawLine(rx1, 0, rx1, rect.height())
+
         # 框选中的橡皮筋
         if self._box_selecting:
             box = QRect(self._box_start, self._box_end).normalized()
@@ -2314,6 +2368,18 @@ class WaveformWidget(QWidget):
             self.interactionStarted.emit()
             if self._editor is not None:
                 self._commit_block_editor()
+            if self._range_select_mode:
+                if self._duration_ms <= 0:
+                    return
+                self._scroll_timer.stop()
+                self._range_selecting = True
+                ms = max(0, min(self._duration_ms, self._ms_at(event.x())))
+                self._range_anchor_ms = ms
+                self._range_current_ms = ms
+                self._retranscribe_range = None
+                self.setCursor(Qt.CrossCursor)
+                self.update()
+                return
         if event.button() == Qt.RightButton:
             index = self._block_at(event.x())
             if index >= 0:
@@ -2388,6 +2454,15 @@ class WaveformWidget(QWidget):
         self._scrubbing = False
 
     def mouseMoveEvent(self, event):
+        if self._range_selecting:
+            self._range_current_ms = max(
+                0, min(self._duration_ms, self._ms_at(event.x()))
+            )
+            self.update()
+            return
+        if self._range_select_mode:
+            self.setCursor(Qt.CrossCursor)
+            return
         if self._box_selecting:
             self._box_end = event.pos()
             self._selected = self._indices_in_box(
@@ -2508,6 +2583,26 @@ class WaveformWidget(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._range_selecting:
+            self._range_selecting = False
+            ms = max(0, min(self._duration_ms, self._ms_at(event.x())))
+            self._range_current_ms = ms
+            start, end = sorted((self._range_anchor_ms, ms))
+            if end - start < 300:
+                self._retranscribe_range = None
+                self.seekRequested.emit((start + end) // 2)
+                self.setCursor(
+                    Qt.CrossCursor
+                    if self._range_select_mode
+                    else Qt.PointingHandCursor
+                )
+                self.update()
+                return
+            self._retranscribe_range = (start, end)
+            self.setCursor(Qt.CrossCursor)
+            self.update()
+            self.rangeSelected.emit(start, end)
+            return
         if self._box_selecting:
             self._box_selecting = False
             box = QRect(self._box_start, self._box_end).normalized()
@@ -3860,6 +3955,209 @@ class HallucinationDetectThread(QThread):
             self.failed.emit(self.generation, f"{type(exc).__name__}: {exc}")
 
 
+class RetranscribeThread(QThread):
+    """提取波形选区音频并用当前转录设置重新识别。"""
+
+    progress = pyqtSignal(int, str)
+    done = pyqtSignal(int, int, object)
+    failed = pyqtSignal(int, int, str)
+
+    def __init__(self, media_path, start_ms, end_ms, config, parent=None):
+        super().__init__(parent)
+        self.media_path = str(media_path)
+        self.start_ms = int(start_ms)
+        self.end_ms = int(end_ms)
+        self.config = config
+        self._cancel_token = None
+
+    def cancel(self):
+        token = self._cancel_token
+        if token is not None:
+            token.cancel()
+
+    def run(self):
+        from videocaptioner.core.asr.transcribe import transcribe
+        from videocaptioner.core.utils.cancellation import (
+            CancelToken,
+            CancelledError,
+        )
+
+        wav_path = None
+        try:
+            self._cancel_token = CancelToken()
+            ffmpeg = ffmpeg_path()
+            if not ffmpeg:
+                raise RuntimeError("找不到 ffmpeg，无法提取选区音频")
+            fd, wav_path = tempfile.mkstemp(
+                suffix=".wav", prefix="vc_retranscribe_"
+            )
+            os.close(fd)
+            duration = max(0.05, (self.end_ms - self.start_ms) / 1000.0)
+            cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-ss",
+                f"{self.start_ms / 1000.0:.3f}",
+                "-t",
+                f"{duration:.3f}",
+                "-i",
+                self.media_path,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                wav_path,
+            ]
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+                timeout=120,
+            )
+            if self._cancel_token.cancelled:
+                raise CancelledError("任务已取消")
+            if (
+                proc.returncode != 0
+                or not Path(wav_path).is_file()
+                or Path(wav_path).stat().st_size <= 44
+            ):
+                detail = (proc.stderr or "").strip()[:200]
+                raise RuntimeError("提取选区音频失败" + (f"：{detail}" if detail else ""))
+
+            self.progress.emit(8, "正在识别选区语音…")
+
+            def on_progress(value, message):
+                self.progress.emit(
+                    8 + int(max(0, min(100, value)) * 0.9),
+                    message or "正在重新转录…",
+                )
+
+            data = transcribe(
+                wav_path,
+                self.config,
+                callback=on_progress,
+                cancel_token=self._cancel_token,
+            )
+            results = []
+            for seg in data.segments:
+                text = (seg.text or "").strip()
+                if not text:
+                    continue
+                start = max(
+                    self.start_ms,
+                    min(self.end_ms, self.start_ms + int(seg.start_time)),
+                )
+                end = max(
+                    self.start_ms,
+                    min(self.end_ms, self.start_ms + int(seg.end_time)),
+                )
+                if end <= start:
+                    end = min(self.end_ms, start + 100)
+                if end <= start:
+                    continue
+                results.append((text, start, end))
+            if not results:
+                raise RuntimeError("选区内未识别到语音")
+            results.sort(key=lambda item: (item[1], item[2]))
+            self.progress.emit(100, "重新转录完成")
+            self.done.emit(self.start_ms, self.end_ms, results)
+        except CancelledError:
+            self.failed.emit(self.start_ms, self.end_ms, "已取消")
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(
+                self.start_ms, self.end_ms, str(exc) or type(exc).__name__
+            )
+        finally:
+            try:
+                if wav_path:
+                    Path(wav_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+class RetranscribePreviewDialog(MessageBoxBase):
+    """局部重转录预览：对比原字幕与重新识别结果，确认后才替换。"""
+
+    def __init__(self, start_ms, end_ms, old_segments, new_segments, parent=None):
+        super().__init__(parent)
+        self.titleLabel = BodyLabel(self.tr("重新转录预览"), self)
+        self.range_label = CaptionLabel(
+            self.tr("选区：{0} → {1}").format(
+                _format_ms(start_ms), _format_ms(end_ms)
+            ),
+            self,
+        )
+        self.range_label.setStyleSheet("color: rgba(128,128,128,0.9);")
+
+        if old_segments:
+            old_title = self.tr("原字幕（将替换 {0} 条）").format(
+                len(old_segments)
+            )
+        else:
+            old_title = self.tr("原字幕（选区内没有字幕，将插入新字幕）")
+        self.old_title = BodyLabel(old_title, self)
+        self.old_edit = PlainTextEdit(self)
+        self.old_edit.setReadOnly(True)
+        self.old_edit.setMinimumHeight(120)
+        self.old_edit.setPlainText(
+            "\n".join(
+                "{0} → {1}  {2}".format(
+                    _format_ms(seg.start_time),
+                    _format_ms(seg.end_time),
+                    seg.text or "",
+                )
+                for seg in old_segments
+            )
+            or self.tr("（无）")
+        )
+
+        self.new_title = BodyLabel(
+            self.tr("重新转录结果（{0} 条）").format(len(new_segments)), self
+        )
+        self.new_edit = PlainTextEdit(self)
+        self.new_edit.setReadOnly(True)
+        self.new_edit.setMinimumHeight(120)
+        self.new_edit.setPlainText(
+            "\n".join(
+                "{0} → {1}  {2}".format(
+                    _format_ms(seg.start_time),
+                    _format_ms(seg.end_time),
+                    seg.text or "",
+                )
+                for seg in new_segments
+            )
+            or self.tr("（无）")
+        )
+
+        self.viewLayout.addWidget(self.titleLabel)
+        self.viewLayout.addWidget(self.range_label)
+        self.viewLayout.addWidget(self.old_title)
+        self.viewLayout.addWidget(self.old_edit)
+        self.viewLayout.addWidget(self.new_title)
+        self.viewLayout.addWidget(self.new_edit)
+        hint = CaptionLabel(
+            self.tr("确认后会用识别结果替换选区内的字幕并清空对应译文；可用 Ctrl+Z 撤回。"),
+            self,
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: rgba(128,128,128,0.9);")
+        self.viewLayout.addWidget(hint)
+        self.viewLayout.setSpacing(8)
+        self.widget.setMinimumWidth(620)
+        self.yesButton.setText(
+            self.tr("替换字幕") if old_segments else self.tr("插入字幕")
+        )
+        self.cancelButton.setText(self.tr("取消"))
+
+
 class SubtitleInspectorPage(QWidget):
     """主窗口内的精准检查页面（不是弹窗）。"""
 
@@ -3955,6 +4253,9 @@ class SubtitleInspectorPage(QWidget):
         self._align_thread: Optional[TimelineAlignThread] = None
         self._semantic_split_thread: Optional[SemanticSplitThread] = None
         self._hallucination_thread: Optional[HallucinationDetectThread] = None
+        self._retranscribe_thread: Optional[RetranscribeThread] = None
+        self._retranscribe_range_mode = False
+        self._retranscribe_preview_data = None
         self._scrub_was_playing = False
         self._scrub_target_ms = 0
         self._last_scrub_time = 0.0
@@ -4210,6 +4511,7 @@ class SubtitleInspectorPage(QWidget):
     def load_subtitle(self, path: str):
         self._finish_table_edit()
         self._flush_draft()
+        self._reset_retranscribe_for_new_data()
         if self._draft_due is not None:
             return
         data = self._read_subtitle(str(path))
@@ -4271,6 +4573,7 @@ class SubtitleInspectorPage(QWidget):
             old_layout.deleteLater()
         self.video_placeholder.show()
         self._stop_loop()
+        self._reset_retranscribe_for_new_data()
         self._invalidate_hallucinations()
         for row in range(self.table.rowCount()):
             if row not in getattr(self, "_highlighted_rows", set()):
@@ -4520,6 +4823,18 @@ class SubtitleInspectorPage(QWidget):
         )
         search_row.addWidget(self.semantic_split_button)
 
+        self.retranscribe_button = PushButton(
+            self.tr("局部重转录"), self, icon=FIF.MICROPHONE
+        )
+        self.retranscribe_button.setToolTip(
+            self.tr(
+                "在波形上拖动框选一段时间，使用当前转录设置重新识别该范围，"
+                "先预览再确认替换"
+            )
+        )
+        self.retranscribe_button.clicked.connect(self.toggle_retranscribe_range_mode)
+        search_row.addWidget(self.retranscribe_button)
+
         self.banned_button = PushButton(
             self.tr("违禁词"), self, icon=FIF.FLAG
         )
@@ -4685,6 +5000,9 @@ class SubtitleInspectorPage(QWidget):
         self.waveform.seekRequested.connect(self.seek_to)
         self.waveform.segmentSelected.connect(self.select_row)
         self.waveform.selectionChanged.connect(self._on_wave_selection)
+        self.waveform.rangeSelected.connect(
+            self._on_retranscribe_range_selected
+        )
         self.waveform.segmentTimesChanged.connect(
             self._on_waveform_times_changed
         )
@@ -8240,7 +8558,8 @@ class SubtitleInspectorPage(QWidget):
         if not cuts:
             return [seg]
         word_count = max(1, count_words(text))
-        max_parts = min(word_count, len(text))
+        # 每条至少保留 MIN_PIECE_WORDS 个词，避免拆出一个词或只有标点的碎片
+        max_parts = min(word_count // MIN_PIECE_WORDS, len(text))
         if max_parts < 2:
             return [seg]
         if len(cuts) > max_parts - 1:
@@ -8269,6 +8588,8 @@ class SubtitleInspectorPage(QWidget):
             ]
         pieces = split_translation_by_weights(text, weights)
         if len(pieces) != len(weights) or any(not p.strip() for p in pieces):
+            return [seg]
+        if any(count_words(piece) < MIN_PIECE_WORDS for piece in pieces):
             return [seg]
         translated = (seg.translated_text or "").strip()
         if translated:
@@ -8321,7 +8642,8 @@ class SubtitleInspectorPage(QWidget):
             count_words(seg.text or "") > max_words for seg in self.segments
         )
         has_gap = any(
-            self._segment_gap_cuts(
+            count_words(seg.text or "") >= MIN_PIECE_WORDS * 2
+            and self._segment_gap_cuts(
                 int(seg.start_time), int(seg.end_time), gap_ms
             )
             and len((seg.text or "").strip()) >= 2
@@ -8535,6 +8857,311 @@ class SubtitleInspectorPage(QWidget):
         thread = getattr(self, "_semantic_split_thread", None)
         if thread is not None and thread.isRunning():
             thread.cancel()
+
+    # ------------------------------------------------------------ 局部重新转录
+    def _refresh_status_label_after_mode(self):
+        if self._selected_rows and 0 <= self.current_row < len(self.segments):
+            seg = self.segments[self.current_row]
+            if len(self._selected_rows) > 1:
+                self.status_label.setText(
+                    self.tr("已选 {0} 条 · 当前第 {1}/{2} 条").format(
+                        len(self._selected_rows),
+                        self.current_row + 1,
+                        len(self.segments),
+                    )
+                )
+            else:
+                self.status_label.setText(
+                    self.tr("第 {0}/{1} 条 · {2} → {3}").format(
+                        self.current_row + 1,
+                        len(self.segments),
+                        _format_ms(seg.start_time),
+                        _format_ms(seg.end_time),
+                    )
+                )
+        elif self.segments:
+            row = max(0, min(self.current_row, len(self.segments) - 1))
+            seg = self.segments[row]
+            self.status_label.setText(
+                self.tr("第 {0}/{1} 条 · {2} → {3}").format(
+                    row + 1,
+                    len(self.segments),
+                    _format_ms(seg.start_time),
+                    _format_ms(seg.end_time),
+                )
+            )
+        else:
+            self.status_label.setText(self.tr("未选择字幕"))
+
+    def _reset_retranscribe_for_new_data(self):
+        thread = getattr(self, "_retranscribe_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.cancel()
+        self._retranscribe_range_mode = False
+        self._retranscribe_preview_data = None
+        wave = getattr(self, "waveform", None)
+        if wave is not None:
+            wave.set_range_select_mode(False)
+        btn = getattr(self, "retranscribe_button", None)
+        if btn is not None:
+            btn.setText(self.tr("局部重转录"))
+            if thread is None or not thread.isRunning():
+                btn.setEnabled(True)
+
+    def _exit_retranscribe_range_mode(self, clear_range: bool = True):
+        self._retranscribe_range_mode = False
+        wave = getattr(self, "waveform", None)
+        if wave is not None:
+            wave.set_range_select_mode(False, clear_range=clear_range)
+        btn = getattr(self, "retranscribe_button", None)
+        if btn is not None:
+            btn.setText(self.tr("局部重转录"))
+            thread = getattr(self, "_retranscribe_thread", None)
+            if thread is None or not thread.isRunning():
+                btn.setEnabled(True)
+        self._refresh_status_label_after_mode()
+
+    def toggle_retranscribe_range_mode(self):
+        thread = getattr(self, "_retranscribe_thread", None)
+        if thread is not None and thread.isRunning():
+            return
+        if self._retranscribe_range_mode:
+            self._exit_retranscribe_range_mode()
+            return
+        if not self.video_path:
+            InfoBar.warning(
+                self.tr("局部重转录"),
+                self.tr("请先导入视频或音频，再在波形上框选时间范围重新转录。"),
+                duration=3500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        self._retranscribe_range_mode = True
+        self.waveform.set_range_select_mode(True)
+        self.retranscribe_button.setText(self.tr("取消框选"))
+        self.status_label.setText(
+            self.tr("局部重转录：在波形上拖动框选时间范围，松开后开始识别")
+        )
+        InfoBar.info(
+            self.tr("局部重转录"),
+            self.tr(
+                "请在下方波形上拖动框选时间范围；松开后会先显示识别预览，"
+                "确认后再替换或插入字幕。"
+            ),
+            duration=4500,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    def _on_retranscribe_range_selected(self, start_ms: int, end_ms: int):
+        thread = getattr(self, "_retranscribe_thread", None)
+        if thread is not None and thread.isRunning():
+            return
+        if not self.video_path:
+            InfoBar.warning(
+                self.tr("局部重转录"),
+                self.tr("请先导入视频或音频，再框选时间范围重新转录。"),
+                duration=3500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            self._exit_retranscribe_range_mode()
+            return
+        self._finish_table_edit()
+        start_ms, end_ms = sorted((int(start_ms), int(end_ms)))
+        duration = int(self.waveform._duration_ms or 0)
+        if duration > 0:
+            start_ms = max(0, min(start_ms, duration))
+            end_ms = max(start_ms, min(end_ms, duration))
+        # 与选区有重叠的字幕整条纳入范围，避免只替换半句丢失前后文
+        overlap_rows = [
+            i
+            for i, seg in enumerate(self.segments)
+            if int(seg.start_time) < end_ms and int(seg.end_time) > start_ms
+        ]
+        if overlap_rows:
+            start_ms = min(
+                [start_ms]
+                + [int(self.segments[i].start_time) for i in overlap_rows]
+            )
+            end_ms = max(
+                [end_ms]
+                + [int(self.segments[i].end_time) for i in overlap_rows]
+            )
+            start_ms = max(0, start_ms)
+            if duration > 0:
+                end_ms = min(end_ms, duration)
+        if end_ms - start_ms < 300:
+            InfoBar.warning(
+                self.tr("选区太短"),
+                self.tr("请至少框选 0.3 秒的时间范围。"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        self.waveform.set_retranscribe_range(start_ms, end_ms)
+        try:
+            from videocaptioner.ui.task_factory import TaskFactory
+
+            task = TaskFactory.create_transcribe_task(
+                self.video_path, need_next_task=False
+            )
+            config = task.transcribe_config
+        except Exception as exc:  # noqa: BLE001
+            InfoBar.error(
+                self.tr("无法开始重新转录"),
+                str(exc),
+                duration=4500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        worker = RetranscribeThread(
+            self.video_path, start_ms, end_ms, config, self
+        )
+        worker.progress.connect(self._on_retranscribe_progress)
+        worker.done.connect(self._on_retranscribe_done)
+        worker.failed.connect(self._on_retranscribe_failed)
+        worker.finished.connect(self._on_retranscribe_finished)
+        self._retranscribe_thread = worker
+        self.waveform.set_range_select_mode(False, clear_range=False)
+        self.retranscribe_button.setEnabled(False)
+        self.retranscribe_button.setText(self.tr("识别中…"))
+        self.status_label.setText(
+            self.tr("正在重新转录选区 {0} → {1}…").format(
+                _format_ms(start_ms), _format_ms(end_ms)
+            )
+        )
+        worker.start()
+
+    def _on_retranscribe_progress(self, value: int, message: str):
+        if self._retranscribe_thread is None:
+            return
+        if message:
+            self.status_label.setText(message)
+        try:
+            percent = max(0, min(100, int(value)))
+            self.retranscribe_button.setText(
+                self.tr("识别中 {0}%").format(percent)
+            )
+        except Exception:
+            pass
+
+    def _on_retranscribe_done(self, start_ms: int, end_ms: int, results):
+        if self._retranscribe_range_mode:
+            self.status_label.setText(self.tr("重新转录完成，正在打开预览…"))
+        self._retranscribe_preview_data = (
+            int(start_ms),
+            int(end_ms),
+            list(results or []),
+        )
+        QTimer.singleShot(0, self._show_retranscribe_preview)
+
+    def _show_retranscribe_preview(self):
+        data = getattr(self, "_retranscribe_preview_data", None)
+        self._retranscribe_preview_data = None
+        if not data:
+            return
+        start_ms, end_ms, results = data
+        new_segments = [
+            ASRDataSeg(text, int(start), int(end))
+            for text, start, end in results
+            if (text or "").strip()
+        ]
+        if not new_segments:
+            InfoBar.warning(
+                self.tr("局部重转录"),
+                self.tr("选区内未识别到可用字幕。"),
+                duration=3500,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+        old_segments = [
+            seg
+            for seg in self.segments
+            if int(seg.start_time) < end_ms and int(seg.end_time) > start_ms
+        ]
+        dialog = RetranscribePreviewDialog(
+            start_ms, end_ms, old_segments, new_segments, self.window()
+        )
+        if dialog.exec_():
+            self._apply_retranscribe(start_ms, end_ms, new_segments)
+        else:
+            self._refresh_status_label_after_mode()
+
+    def _on_retranscribe_failed(self, start_ms: int, end_ms: int, error: str):
+        if error == "已取消":
+            InfoBar.info(
+                self.tr("局部重转录"),
+                self.tr("已取消重新转录，字幕保持不变。"),
+                duration=3000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+        else:
+            InfoBar.error(
+                self.tr("局部重转录失败"),
+                error or self.tr("重新转录失败"),
+                duration=5000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM,
+            )
+        self._refresh_status_label_after_mode()
+
+    def _on_retranscribe_finished(self):
+        self._retranscribe_thread = None
+        btn = getattr(self, "retranscribe_button", None)
+        if btn is not None:
+            btn.setEnabled(True)
+            btn.setText(
+                self.tr("取消框选")
+                if self._retranscribe_range_mode
+                else self.tr("局部重转录")
+            )
+        if self._retranscribe_range_mode:
+            self.waveform.set_range_select_mode(True)
+
+    def _apply_retranscribe(self, start_ms: int, end_ms: int, new_segments):
+        old_rows = [
+            i
+            for i, seg in enumerate(self.segments)
+            if int(seg.start_time) < end_ms and int(seg.end_time) > start_ms
+        ]
+        old_set = set(old_rows)
+        remaining = [
+            seg for i, seg in enumerate(self.segments) if i not in old_set
+        ]
+        insert_at = len(remaining)
+        for index, seg in enumerate(remaining):
+            if int(seg.start_time) >= start_ms:
+                insert_at = index
+                break
+        self._last_history_time = 0
+        self._snapshot()
+        self.segments = (
+            remaining[:insert_at] + list(new_segments) + remaining[insert_at:]
+        )
+        self.asr_data.segments = self.segments
+        self._rebuild_all()
+        self._exit_retranscribe_range_mode()
+        if self.segments:
+            self.select_row(
+                min(insert_at, len(self.segments) - 1), seek=False
+            )
+        self._mark_dirty()
+        action = self.tr("替换") if old_rows else self.tr("插入")
+        InfoBar.success(
+            self.tr("局部重转录完成"),
+            self.tr("已{0} {1} 条字幕，Ctrl+Z 可撤回。").format(
+                action, len(new_segments)
+            ),
+            duration=4000,
+            parent=self,
+            position=InfoBarPosition.BOTTOM,
+        )
 
     def save_subtitle_as(self):
         """另存为：复制一份到新位置，当前仍然编辑原文件。"""
@@ -8896,6 +9523,10 @@ class SubtitleInspectorPage(QWidget):
         self._finish_table_edit()
         self._flush_draft()
         self._save_resume_position()
+        thread = getattr(self, "_retranscribe_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.cancel()
+            thread.wait(3000)
         try:
             if (
                 self._scrub_audio_process is not None
@@ -8959,6 +9590,10 @@ class SubtitleInspectorPage(QWidget):
 
     def keyPressEvent(self, event):
         # 焦点在波形/画布等子控件上时，空格和左右键也要能控制播放
+        if event.key() == Qt.Key_Escape and self._retranscribe_range_mode:
+            self._exit_retranscribe_range_mode()
+            event.accept()
+            return
         if not self._is_text_editing():
             if event.key() == Qt.Key_Space:
                 self.toggle_play()
@@ -9206,8 +9841,9 @@ class SemanticSplitDialog(MessageBoxBase):
         hint = CaptionLabel(
             self.tr(
                 "超过上限的字幕会用小型语义模型自动找断点拆成多条，"
-                "时间按文字比例分配并吸附到附近停顿；跨过音频长停顿的字幕"
-                "也会按停顿自动断开。可用 Ctrl+Z 撤回。"
+                "每条至少保留 3 个词（中文按字、标点不计）；"
+                "跨过音频长停顿的字幕也会按停顿断开，但不会拆出不足 3 个词"
+                "或只有标点的碎片。可用 Ctrl+Z 撤回。"
             ),
             self,
         )

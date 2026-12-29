@@ -475,11 +475,23 @@ class SubtitleSplitter:
             logger.warning("本地语义断句失败，退回规则断句：%s", exc)
             pieces = []
         if not pieces or len(pieces) < 2:
-            return self._pack_block_by_length(segments)
+            return [
+                ASRDataSeg(
+                    merged_text,
+                    segments[0].start_time,
+                    segments[-1].end_time,
+                )
+            ]
         aligned = self._merge_semantic_pieces(segments, pieces)
         if aligned is None:
-            logger.warning("语义断点无法对齐时间戳，退回规则断句")
-            return self._pack_block_by_length(segments)
+            logger.warning("语义断点无法对齐时间戳，保留整句")
+            return [
+                ASRDataSeg(
+                    merged_text,
+                    segments[0].start_time,
+                    segments[-1].end_time,
+                )
+            ]
         return aligned
 
     @staticmethod
