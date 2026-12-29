@@ -124,9 +124,10 @@ class TaskFactory:
 
         # 构建输出路径
         if need_next_task:
-            # 只有开启「字幕分割」时才需要词级时间戳；
-            # 关闭时让转录阶段直接输出自然句子，后续按原句翻译，不再重新切分。
-            need_word_time_stamp = bool(cfg.need_split.value)
+            # 总是请求词级时间戳：断句需要真实的停顿位置。
+            # 否则日文等语言的整段话里，两个人说话之间的停顿
+            # 在句子级时间戳里根本看不到，怎么调阈值都分不开。
+            need_word_time_stamp = True
             output_path = str(
                 Path(cfg.work_dir.value)
                 / file_name

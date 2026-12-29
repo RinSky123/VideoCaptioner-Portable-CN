@@ -4,7 +4,7 @@ from typing import List
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from videocaptioner.core.asr.asr_data import ASRData
+from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
 from videocaptioner.core.entities import (
     SubtitleConfig,
     SubtitleLayoutEnum,
@@ -27,8 +27,10 @@ from videocaptioner.core.translate.types import TargetLanguage, TranslatorType
 from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.sentence_refine import (
+    _ends_with_sentence_punct,
     normalize_sentences,
 )
+from videocaptioner.core.utils.text_utils import is_space_separated_language
 
 # 译文是中日韩文字时，合并上限按“字”算，其余语言按“词”算
 _CJK_TARGET_LANGUAGES = {
@@ -162,6 +164,15 @@ class SubtitleThread(QThread):
             # 是否要做断句：只由「字幕分割」开关决定。
             # 开关关闭时完全跳过分割、规范化和去标点，按转录原句逐条翻译。
             should_split = self._should_split(subtitle_config, asr_data)
+            if (
+                not should_split
+                and bool(getattr(self.task, "source_word_timestamps", False))
+                and asr_data.is_word_timestamp()
+            ):
+                # 一键流程的原始字幕是词级时间戳；字幕优化面板关闭分割时，
+                # 只按原转录的句末标点还原句子，不使用单行长度/停顿/去标点设置。
+                asr_data = self._restore_transcription_sentences(asr_data)
+                self.update_all.emit(asr_data.to_json())
 
             # 1. 拆成词级时间戳（没有词级信息时按字符估算）
             if should_split and not asr_data.is_word_timestamp():
@@ -425,6 +436,54 @@ class SubtitleThread(QThread):
 
         # 默认「仅译文」
         return [_save_one(translated_lang, "", SubtitleLayoutEnum.ONLY_TRANSLATE)]
+
+    @staticmethod
+    def _restore_transcription_sentences(asr_data: ASRData) -> ASRData:
+        """把转录词级字幕按句末标点还原成句子，不使用任何分割设置。"""
+        if not asr_data.segments:
+            return asr_data
+        merged: List[ASRDataSeg] = []
+        current: List[ASRDataSeg] = []
+
+        def flush():
+            nonlocal current
+            if not current:
+                return
+            text = ""
+            for seg in current:
+                part = seg.text or ""
+                if not part.strip():
+                    continue
+                if (
+                    text
+                    and not text[-1].isspace()
+                    and not part[0].isspace()
+                    and (
+                        is_space_separated_language(text)
+                        or is_space_separated_language(part)
+                    )
+                ):
+                    text += " "
+                text += part
+            text = text.strip()
+            if text:
+                merged.append(
+                    ASRDataSeg(
+                        text,
+                        current[0].start_time,
+                        current[-1].end_time,
+                    )
+                )
+            current = []
+
+        for seg in asr_data.segments:
+            if not (seg.text or "").strip():
+                continue
+            current.append(seg)
+            if _ends_with_sentence_punct(seg.text):
+                flush()
+        flush()
+        return ASRData(merged) if merged else asr_data
 
     @staticmethod
     def _should_split(subtitle_config: SubtitleConfig, asr_data: ASRData) -> bool:
