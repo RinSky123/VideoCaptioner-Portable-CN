@@ -4769,6 +4769,8 @@ class SubtitleInspectorPage(QWidget):
         # 搜索 / 替换
         search_bar = FlowBar(self, 6, 6)
         search_row = search_bar
+        edit_actions_bar = FlowBar(self, 6, 6)
+        self.edit_actions_bar = edit_actions_bar
         self.search_edit = LineEdit(self)
         self.search_edit.setPlaceholderText(self.tr("搜索字幕…"))
         self.search_edit.setToolTip(self.tr("搜索和替换均包含原文与译文，不区分大小写"))
@@ -4801,13 +4803,13 @@ class SubtitleInspectorPage(QWidget):
 
         self.add_empty_button = PushButton(self.tr("加空字幕"), self, icon=FIF.ADD)
         self.add_empty_button.clicked.connect(self.insert_empty_row)
-        search_row.addWidget(self.add_empty_button)
+        edit_actions_bar.addWidget(self.add_empty_button)
 
         self.split_button = PushButton(self.tr("拆分…"), self, icon=FIF.ADD)
         self.split_button.clicked.connect(
             lambda: self.split_row_with_dialog(self.current_row)
         )
-        search_row.addWidget(self.split_button)
+        edit_actions_bar.addWidget(self.split_button)
 
         self.semantic_split_button = PushButton(
             self.tr("语义拆分"), self, icon=FIF.ALIGNMENT
@@ -4821,7 +4823,7 @@ class SubtitleInspectorPage(QWidget):
         self.semantic_split_button.clicked.connect(
             self.semantic_split_with_dialog
         )
-        search_row.addWidget(self.semantic_split_button)
+        edit_actions_bar.addWidget(self.semantic_split_button)
 
         self.retranscribe_button = PushButton(
             self.tr("局部重转录"), self, icon=FIF.MICROPHONE
@@ -4867,6 +4869,7 @@ class SubtitleInspectorPage(QWidget):
         self.overlong_label.setStyleSheet("color: #F0A020;")
         search_row.addWidget(self.overlong_label)
         root.addWidget(search_bar)
+        root.addWidget(edit_actions_bar)
 
         # 三栏主体
         self.splitter = QSplitter(Qt.Horizontal, self)
