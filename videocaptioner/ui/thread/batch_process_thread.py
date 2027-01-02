@@ -42,6 +42,10 @@ class BatchProcessThread(QObject):
         self._dispatch.setSingleShot(True)
         self._dispatch.timeout.connect(self._run_next)
 
+    def is_idle(self) -> bool:
+        """当前没有排队或运行中的任务。"""
+        return not self.task_queue and not self.current_tasks and self._worker is None
+
     def add_task(self, task: BatchTask) -> bool:
         if self._shutdown or task.file_path in self.current_tasks:
             return False

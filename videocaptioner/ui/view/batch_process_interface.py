@@ -1,7 +1,7 @@
 import json
 import os
 
-from PyQt5.QtCore import QIODevice, QSaveFile, Qt
+from PyQt5.QtCore import QIODevice, QSaveFile, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
     QFileDialog,
@@ -45,6 +45,7 @@ from videocaptioner.core.entities import (
 )
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.ui.common.config import cfg
+from videocaptioner.ui.common.task_notification import notify_task
 from videocaptioner.ui.thread.batch_process_thread import (
     BatchProcessThread,
     BatchTask,
@@ -62,6 +63,11 @@ class BatchProcessInterface(QWidget):
         self._queue_warning = False
         self._load_failed = False
         self._pending = self._load_queue()
+        self._batch_notice_active = False
+        self._batch_notice_done = 0
+        self._batch_notice_failed = 0
+        self._batch_notice_type = ""
+        self._batch_notice_error = ""
 
         self.init_ui()
         self.setup_connections()
@@ -521,13 +527,20 @@ class BatchProcessInterface(QWidget):
         item.setForeground(QColor("#dc5959"))
 
     def on_task_error(self, file_path: str, error: str):
+        matched = False
         for _, path, item in self._rows():
             if path == file_path:
                 self._set_failed(item, str(BatchTaskStatus.FAILED), error)
                 self._save_queue()
+                matched = True
                 break
+        if matched and self._batch_notice_active:
+            self._batch_notice_failed += 1
+            self._batch_notice_error = str(error or "")
+            QTimer.singleShot(0, self._maybe_notify_batch_done)
 
     def on_task_completed(self, file_path: str):
+        matched = False
         for row, path, item in self._rows():
             if path == file_path:
                 item.setData(Qt.UserRole, BatchTaskStatus.COMPLETED.name)
@@ -536,10 +549,44 @@ class BatchProcessInterface(QWidget):
                 item.setForeground(QColor("#13A10E"))
                 self.task_table.cellWidget(row, 1).setValue(100)
                 self._save_queue()
+                matched = True
                 break
+        if matched and self._batch_notice_active:
+            self._batch_notice_done += 1
+            QTimer.singleShot(0, self._maybe_notify_batch_done)
+
+    def _maybe_notify_batch_done(self):
+        if not self._batch_notice_active:
+            return
+        if not self.batch_thread.is_idle():
+            return
+        done = self._batch_notice_done
+        failed = self._batch_notice_failed
+        mode = self._batch_notice_type or "批量任务"
+        error = self._batch_notice_error
+        self._batch_notice_active = False
+        self._batch_notice_done = 0
+        self._batch_notice_failed = 0
+        self._batch_notice_type = ""
+        self._batch_notice_error = ""
+        if done == 0 and failed == 0:
+            return
+        if failed == 0:
+            notify_task("批量处理完成", f"{mode}：完成 {done} 个任务")
+        elif done == 0:
+            detail = f"{mode}：{failed} 个任务失败"
+            if error:
+                detail += f"。{error}"
+            notify_task("批量处理失败", detail, success=False)
+        else:
+            detail = f"{mode}：完成 {done} 个，失败 {failed} 个"
+            if error:
+                detail += f"。{error}"
+            notify_task("批量处理部分失败", detail, success=False)
 
     def _enqueue(self, states, only_path=None):
         mode = BatchTaskType(self.task_type_combo.currentText())
+        was_idle = self.batch_thread.is_idle()
         started = 0
         for row, path, item in self._rows():
             if only_path is not None and path != only_path:
@@ -557,6 +604,18 @@ class BatchProcessInterface(QWidget):
                 started += 1
         self._save_queue()
         if started:
+            if was_idle:
+                self._batch_notice_done = 0
+                self._batch_notice_failed = 0
+                self._batch_notice_error = ""
+                self._batch_notice_type = str(mode)
+                self._batch_notice_active = True
+            elif not self._batch_notice_active:
+                self._batch_notice_done = 0
+                self._batch_notice_failed = 0
+                self._batch_notice_error = ""
+                self._batch_notice_type = str(mode)
+                self._batch_notice_active = True
             InfoBar.success(self.tr("开始处理"), self.tr("已加入队列：{0} 个任务").format(started),
                             duration=INFOBAR_DURATION_SUCCESS, position=InfoBarPosition.TOP, parent=self)
 

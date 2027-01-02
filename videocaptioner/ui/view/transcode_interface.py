@@ -97,6 +97,7 @@ from videocaptioner.core.utils.transcoder import (
 )
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.display_names import short_audio_channel_name
+from videocaptioner.ui.common.task_notification import notify_task
 from videocaptioner.ui.components.AudioChannelDialog import AudioChannelDialog
 from videocaptioner.ui.task_factory import TaskFactory
 
@@ -4806,6 +4807,7 @@ class TranscodeInterface(QWidget):
         if hasattr(self, "silence_cut_btn"):
             self.silence_cut_btn.setEnabled(False)
 
+        self._running_mode = self._current_mode()
         if self._current_mode() == "silence" and hasattr(self, "silence_page"):
             self._silence_running_action = self._silence_action or "cut"
             self.silence_page.setEnabled(False)
@@ -4919,6 +4921,48 @@ class TranscodeInterface(QWidget):
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
+
+        if not cancelled:
+            run_mode = getattr(self, "_running_mode", "")
+            if self.silence_only or run_mode == "silence":
+                label = "去气口导出" if action == "export_audio" else "去气口切分"
+            elif self.video_only:
+                label = "视频压制"
+            else:
+                label = {
+                    "video": "视频转码",
+                    "audio": "音频转码",
+                    "image": "图片转码",
+                    "subtitle": "字幕转换",
+                    "extract": "提取音频",
+                }.get(run_mode, "转码")
+            is_silence_preview = (
+                (self.silence_only or run_mode == "silence")
+                and action in ("cut", "review")
+            )
+            if saved and not errors:
+                if not is_silence_preview:
+                    if action == "export_audio" and (self.silence_only or run_mode == "silence"):
+                        audio_count = sum(
+                            Path(f).suffix.lower() in AUDIO_EXTS for f in saved
+                        )
+                        message = f"已导出 {audio_count} 个音频、{len(saved) - audio_count} 个字幕"
+                    elif len(saved) == 1:
+                        message = f"已生成 {Path(saved[0]).name}"
+                    else:
+                        message = f"已生成 {len(saved)} 个文件"
+                    notify_task(f"{label}完成", message)
+            elif errors:
+                title = f"{label}部分失败" if saved else f"{label}失败"
+                detail = errors[0]
+                if len(errors) > 1:
+                    detail = f"成功 {len(saved)} 个，失败 {len(errors)} 个：{detail}"
+                elif saved:
+                    detail = f"成功 {len(saved)} 个，失败 1 个：{detail}"
+                notify_task(title, detail, success=False)
+            elif not saved:
+                notify_task(f"{label}失败", "没有生成文件", success=False)
+
         self.worker = None
         if hasattr(self, "start_btn"):
             self._sync_start_button()

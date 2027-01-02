@@ -53,9 +53,25 @@ from videocaptioner.core.translate.types import TargetLanguage
 from videocaptioner.core.utils.platform_utils import open_folder, reveal_in_explorer
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
+from videocaptioner.ui.common.task_notification import notify_task, task_file_name
 from videocaptioner.ui.components.SubtitleSettingDialog import SubtitleSettingDialog
 from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.thread.subtitle_thread import RetranslateThread, SubtitleThread
+
+
+def _subtitle_task_notice_title(task, success: bool) -> str:
+    config = getattr(task, "subtitle_config", None)
+    need_translate = bool(getattr(config, "need_translate", False))
+    need_optimize = bool(getattr(config, "need_optimize", False))
+    if need_translate and need_optimize:
+        action = "字幕翻译与优化"
+    elif need_translate:
+        action = "字幕翻译"
+    elif need_optimize:
+        action = "字幕优化"
+    else:
+        action = "字幕处理"
+    return action + ("完成" if success else "失败")
 
 
 class SubtitleTableModel(QAbstractTableModel):
@@ -551,8 +567,17 @@ class SubtitleInterface(QWidget):
         self.start_button.setEnabled(True)
         self.cancel_button.hide()
         self.progress_bar.setValue(100)
-        if self.task and self.task.need_next_task:
+        is_flow = bool(self.task and self.task.need_next_task)
+        if is_flow:
             self.finished.emit(video_path, output_path)
+        else:
+            name = task_file_name(
+                self.subtitle_path or video_path or output_path, "字幕"
+            )
+            notify_task(
+                _subtitle_task_notice_title(self.task, True),
+                f"{name} 处理完成",
+            )
         InfoBar.success(
             self.tr("优化完成"),
             self.tr("优化完成字幕..."),
@@ -565,6 +590,13 @@ class SubtitleInterface(QWidget):
         self.start_button.setEnabled(True)
         self.cancel_button.hide()  # 隐藏取消按钮
         self.progress_bar.error()
+        if not (self.task and getattr(self.task, "need_next_task", False)):
+            name = task_file_name(self.subtitle_path, "字幕")
+            notify_task(
+                _subtitle_task_notice_title(self.task, False),
+                f"{name}：{error}",
+                success=False,
+            )
         InfoBar.error(
             self.tr("优化失败"),
             self.tr(error),
@@ -948,6 +980,8 @@ class SubtitleInterface(QWidget):
         self.model.update_data(result)
         self.progress_bar.setValue(100)
         self.status_label.setText(self.tr("重新翻译完成"))
+        name = task_file_name(self.subtitle_path, "字幕")
+        notify_task("重新翻译完成", f"{name} 选中行已更新")
         InfoBar.success(
             self.tr("翻译完成"),
             self.tr("已更新选中行的翻译"),
@@ -959,6 +993,8 @@ class SubtitleInterface(QWidget):
         self.start_button.setEnabled(True)
         self.progress_bar.error()
         self.status_label.setText(self.tr("重新翻译失败"))
+        name = task_file_name(self.subtitle_path, "字幕")
+        notify_task("重新翻译失败", f"{name}：{error}", success=False)
         InfoBar.error(
             self.tr("翻译失败"),
             error,

@@ -35,6 +35,7 @@ from videocaptioner.core.constant import (
     INFOBAR_DURATION_WARNING,
 )
 from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.ui.common.task_notification import notify_task
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.core.utils.pr_project import (
     PR_TARGETS,
@@ -285,6 +286,18 @@ class PRDowngradeInterface(QWidget):
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
+        if saved and not errors:
+            notify_task("PR 工程降级完成", f"已生成 {len(saved)} 个新工程")
+        elif errors:
+            title = "PR 工程降级部分失败" if saved else "PR 工程降级失败"
+            detail = errors[0]
+            if len(errors) > 1:
+                detail = f"成功 {len(saved)} 个，失败 {len(errors)} 个：{detail}"
+            elif saved:
+                detail = f"成功 {len(saved)} 个，失败 1 个：{detail}"
+            notify_task(title, detail, success=False)
+        elif not saved:
+            notify_task("PR 工程降级失败", "没有生成文件", success=False)
         self.worker = None
 
     # ------------------------------------------------------------ 其他

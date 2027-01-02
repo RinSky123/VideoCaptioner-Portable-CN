@@ -38,6 +38,7 @@ from videocaptioner.core.constant import (
 )
 from videocaptioner.core.utils.cancellation import CancelToken, CancelledError
 from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.ui.common.task_notification import notify_task
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.core.utils.transcoder import (
     compress_video,
@@ -547,6 +548,23 @@ class CompressInterface(QWidget):
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
+        if not cancelled:
+            if saved and not errors:
+                if len(saved) == 1:
+                    message = f"已生成 {Path(saved[0]).name}"
+                else:
+                    message = f"已生成 {len(saved)} 个文件"
+                notify_task("视频压缩完成", message)
+            elif errors:
+                title = "视频压缩部分失败" if saved else "视频压缩失败"
+                detail = errors[0]
+                if len(errors) > 1:
+                    detail = f"成功 {len(saved)} 个，失败 {len(errors)} 个：{detail}"
+                elif saved:
+                    detail = f"成功 {len(saved)} 个，失败 1 个：{detail}"
+                notify_task(title, detail, success=False)
+            elif not saved:
+                notify_task("视频压缩失败", "没有生成文件", success=False)
         self.worker = None
 
     # ------------------------------------------------------------ 其他

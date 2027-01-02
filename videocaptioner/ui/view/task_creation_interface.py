@@ -36,6 +36,7 @@ from videocaptioner.core.entities import (
     SupportedVideoFormats,
 )
 from videocaptioner.ui.common.config import cfg
+from videocaptioner.ui.common.task_notification import notify_task
 from videocaptioner.ui.components.AudioTrackSelectionDialog import (
     detect_and_choose_audio_track,
 )
@@ -349,6 +350,7 @@ class TaskCreationInterface(QWidget):
                 parent=self.parent(),
             )
         else:
+            notify_task("视频下载失败", "未能获取视频文件", success=False)
             InfoBar.error(
                 self.tr("错误"),
                 self.tr("视频下载失败"),
@@ -363,6 +365,7 @@ class TaskCreationInterface(QWidget):
         self.status_label.setText(status)
 
     def on_create_task_error(self, error):
+        notify_task("视频下载失败", str(error), success=False)
         InfoBar.error(
             self.tr("错误"),
             self.tr(error),

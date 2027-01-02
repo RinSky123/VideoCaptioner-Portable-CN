@@ -44,6 +44,7 @@ from videocaptioner.core.subtitle.subtitle_extractor import (
 )
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.platform_utils import open_folder
+from videocaptioner.ui.common.task_notification import notify_task
 
 logger = setup_logger("subtitle_extract_interface")
 
@@ -374,6 +375,18 @@ class SubtitleExtractInterface(QWidget):
 
         if not saved and not skipped:
             self._show_warning(self.tr("没有提取到任何字幕"))
+        if saved and not skipped:
+            notify_task("字幕提取完成", f"已导出 {len(saved)} 个字幕文件")
+        elif skipped:
+            title = "字幕提取部分失败" if saved else "字幕提取失败"
+            detail = skipped[0]
+            if len(skipped) > 1:
+                detail = f"成功 {len(saved)} 个，失败 {len(skipped)} 个：{detail}"
+            elif saved:
+                detail = f"成功 {len(saved)} 个，失败 1 个：{detail}"
+            notify_task(title, detail, success=False)
+        else:
+            notify_task("字幕提取失败", "没有提取到任何字幕", success=False)
 
     # ------------------------------------------------------------------ 辅助
     def _set_busy(self, busy: bool, message: str = ""):

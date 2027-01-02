@@ -27,6 +27,7 @@ from qfluentwidgets import FluentIcon as FIF
 
 from videocaptioner.core.constant import (
     INFOBAR_DURATION_ERROR,
+    INFOBAR_DURATION_INFO,
     INFOBAR_DURATION_SUCCESS,
     INFOBAR_DURATION_WARNING,
 )
@@ -41,6 +42,7 @@ from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
+from videocaptioner.ui.common.task_notification import notify_task, task_file_name
 from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.thread.video_synthesis_thread import VideoSynthesisThread
 
@@ -517,12 +519,19 @@ class VideoSynthesisInterface(QWidget):
     def on_video_synthesis_finished(self, task):
         self.synthesize_button.setEnabled(True)
         self.progress_bar.setValue(100)
+        is_flow = bool(getattr(task, "need_next_task", False))
         need_video = bool(task.synthesis_config and task.synthesis_config.need_video)
         if not need_video:
             self.status_label.setText(self.tr("已跳过合成（开关关闭）"))
             logger.info("合成完成但开关关闭，仅保留字幕")
             self.flow_progress.emit(100, self.tr("已跳过合成"))
             self.flow_done.emit(True)
+            if not is_flow:
+                name = task_file_name(task.video_path or task.output_path, "任务")
+                notify_task(
+                    "视频合成完成",
+                    f"{name} 合成视频开关关闭，仅生成字幕文件",
+                )
             InfoBar.info(
                 self.tr("已跳过合成"),
                 self.tr("合成视频开关关闭，仅生成字幕文件"),
@@ -537,6 +546,13 @@ class VideoSynthesisInterface(QWidget):
             self.status_label.setText(self.tr("合成失败：没有生成视频"))
             self.progress_bar.error()
             self.flow_done.emit(False)
+            if not is_flow:
+                name = task_file_name(task.video_path, "任务")
+                notify_task(
+                    "视频合成失败",
+                    f"{name}：没有生成视频文件",
+                    success=False,
+                )
             InfoBar.error(
                 self.tr("合成失败"),
                 self.tr("没有生成视频文件，请查看日志。"),
@@ -549,6 +565,8 @@ class VideoSynthesisInterface(QWidget):
         self.open_video_folder()
         self.flow_progress.emit(100, self.tr("合成完成"))
         self.flow_done.emit(True)
+        if not is_flow:
+            notify_task("视频合成完成", f"已生成 {output.name}")
         InfoBar.success(
             self.tr("成功"),
             self.tr("视频合成已完成"),
@@ -565,6 +583,14 @@ class VideoSynthesisInterface(QWidget):
     def on_video_synthesis_error(self, error):
         self.synthesize_button.setEnabled(True)
         self.progress_bar.error()
+        is_flow = bool(
+            self.task is not None and getattr(self.task, "need_next_task", False)
+        )
+        if not is_flow:
+            name = task_file_name(
+                getattr(self.task, "video_path", None), "任务"
+            )
+            notify_task("视频合成失败", f"{name}：{error}", success=False)
         self.flow_done.emit(False)
         InfoBar.error(
             self.tr("错误"),

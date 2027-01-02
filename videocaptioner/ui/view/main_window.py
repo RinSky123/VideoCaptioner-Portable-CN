@@ -24,6 +24,7 @@ from videocaptioner.config import ASSETS_PATH, GITHUB_REPO_URL, SETTINGS_PATH
 from videocaptioner.core.constant import INFOBAR_DURATION_FOREVER
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.ui.common.config import cfg
+from videocaptioner.ui.common.task_notification import bind_main_window
 from videocaptioner.ui.view.batch_process_interface import BatchProcessInterface
 from videocaptioner.ui.view.compress_hub_interface import CompressHubInterface
 from videocaptioner.ui.view.project_downgrade_interface import (
@@ -112,6 +113,7 @@ class MainWindow(FluentWindow):
 
         # 检查系统依赖
         self._check_ffmpeg()
+        bind_main_window(self)
 
         # 注册退出处理， 清理进程
         atexit.register(self.stop)

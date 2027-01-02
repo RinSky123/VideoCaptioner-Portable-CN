@@ -12,6 +12,7 @@ from qfluentwidgets import BodyLabel, ProgressBar, PushButton, SegmentedWidget
 
 from videocaptioner.core.llm.context import generate_task_id
 from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.ui.common.task_notification import notify_task, task_file_name
 from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.view.subtitle_interface import SubtitleInterface
 from videocaptioner.ui.view.task_creation_interface import TaskCreationInterface
@@ -32,6 +33,7 @@ class HomeInterface(QWidget):
         self._flow_active = False
         self._flow_cancelled = False
         self._flow_stage = ""
+        self._flow_source_name = ""
 
         # 设置对象名称和样式
         self.setObjectName("HomeInterface")
@@ -126,6 +128,7 @@ class HomeInterface(QWidget):
         # 流程开始，生成新的 task_id
         self._flow_active = True
         self._flow_stage = "transcription"
+        self._flow_source_name = task_file_name(file_path, "任务")
         self._show_flow_bar("准备转录…")
         self._current_task_id = generate_task_id()
 
@@ -241,6 +244,8 @@ class HomeInterface(QWidget):
             return
         self._flow_active = False
         self._flow_stage = ""
+        name = self._flow_source_name or "任务"
+        notify_task("一键任务失败", f"{name}：{message}", success=False)
         self.flow_status.setText(self.tr("流程出错：{0}").format(message))
         self.flow_cancel.setEnabled(False)
         QTimer.singleShot(3000, self._hide_flow_bar_if_idle)
@@ -248,12 +253,34 @@ class HomeInterface(QWidget):
     def _on_flow_done(self, ok: bool = True):
         if not self._flow_active:
             return
+        synth_task = getattr(self.video_synthesis_interface, "task", None)
+        if synth_task is not None and not getattr(
+            synth_task, "need_next_task", False
+        ):
+            return
         self._flow_active = False
         self._flow_stage = ""
+        name = self._flow_source_name or "任务"
         if ok:
+            task = getattr(self.video_synthesis_interface, "task", None)
+            config = getattr(task, "synthesis_config", None)
+            skipped_video = config is not None and not bool(
+                getattr(config, "need_video", True)
+            )
+            message = (
+                f"{name} 已处理完成（仅生成字幕）"
+                if skipped_video
+                else f"{name} 已处理完成"
+            )
+            notify_task("一键任务完成", message)
             self.flow_progress.setValue(100)
             self.flow_status.setText(self.tr("全部完成"))
         else:
+            notify_task(
+                "一键任务失败",
+                f"{name}：视频合成失败，请查看软件内提示",
+                success=False,
+            )
             self.flow_status.setText(self.tr("已完成，但有步骤失败"))
         self.flow_cancel.setEnabled(False)
         QTimer.singleShot(3000, self._hide_flow_bar_if_idle)

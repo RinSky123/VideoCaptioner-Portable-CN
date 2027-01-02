@@ -49,6 +49,7 @@ from videocaptioner.core.entities import (
 from videocaptioner.core.utils.platform_utils import get_available_transcribe_models, open_folder
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
+from videocaptioner.ui.common.task_notification import notify_task, task_file_name
 from videocaptioner.ui.components.AudioTrackSelectionDialog import (
     detect_and_choose_audio_track,
 )
@@ -351,8 +352,12 @@ class VideoInfoCard(CardWidget):
         self.start_button.setEnabled(True)
         self.start_button.setText(self.tr("重新转录"))
         self.progress_ring.hide()
+        is_flow = bool(self.task is not None and getattr(self.task, "need_next_task", False))
         if self.transcription_interface is not None:
             self.transcription_interface.flow_error.emit(str(error))
+        if not is_flow:
+            name = task_file_name(getattr(self.task, "file_path", None))
+            notify_task("转录失败", f"{name}：{error}", success=False)
         InfoBar.error(
             self.tr("转录失败"),
             self.tr(error),
@@ -365,6 +370,9 @@ class VideoInfoCard(CardWidget):
         self.start_button.setEnabled(True)
         self.start_button.setText(self.tr("转录完成"))
         self.progress_ring.hide()
+        if not getattr(task, "need_next_task", False):
+            name = task_file_name(getattr(task, "file_path", None))
+            notify_task("转录完成", f"{name} 已生成字幕")
         self.finished.emit(task)
 
     def reset_ui(self):
